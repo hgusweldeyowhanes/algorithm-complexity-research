@@ -12,6 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from algoselect.algorithms import ALGORITHMS
 from algoselect.benchmark import Observation, benchmark_graph, feasible
 from algoselect.features import (
     BASIC_COUNTS,
@@ -251,7 +252,7 @@ def ablation(train: list[Case], test: list[Case]) -> list[dict]:
             "mae_ms": sc.mae,
             "r2": sc.r2,
             "regret": pts["median_regret"],
-            "feature_count": len(names) + 5,
+            "feature_count": len(names) + 3 * len(ALGORITHMS),
         })
     return rows
 
@@ -275,7 +276,8 @@ def permutation_importance(train: list[Case], test: list[Case]) -> list[tuple[st
     return ranked[:8]
 
 
-SIZE_SPLIT = 120
+# Train band must contain several vertex counts, or log-size slopes cannot be fit.
+SIZE_SPLIT = 300
 
 
 def split_cases(cases: list[Case], seed: int = 1):

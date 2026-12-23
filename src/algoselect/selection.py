@@ -1,6 +1,7 @@
 """Feasible-set selectors: fixed, rule, predict-then-select, classifier, oracle."""
 from __future__ import annotations
 
+import math
 import time
 
 from algoselect.algorithms import ALGORITHMS
@@ -45,8 +46,17 @@ def oracle(runtime: dict[str, float]) -> str:
 
 
 def design_row(feats: dict[str, float], names: tuple[str, ...], algorithm: str) -> list[float]:
+    """Graph features, algorithm one-hot, and per-algorithm log-size terms.
+
+    The regressors fit log runtime. Per-algorithm log V and log E terms let each
+    algorithm keep its own growth slope, so heap and array Dijkstra can diverge
+    as graphs get larger.
+    """
     base = vector(feats, names)
-    return base + [1.0 if algorithm == name else 0.0 for name in ALGORITHMS]
+    onehot = [1.0 if algorithm == name else 0.0 for name in ALGORITHMS]
+    log_v = math.log10(max(feats["vertices"], 1.0))
+    log_e = math.log10(max(feats["edges"], 0.0) + 1.0)
+    return base + onehot + [flag * log_v for flag in onehot] + [flag * log_e for flag in onehot]
 
 
 def predict_then_select(model, graph: GraphInstance, feats: dict[str, float], names: tuple[str, ...]) -> str:
@@ -62,6 +72,7 @@ def cheap_gated_select(graph: GraphInstance) -> tuple[str, dict[str, float], flo
     Unweighted graphs take BFS from the graph flag and skip feature extraction.
     Other graphs use counts and weights only. Clustering and BFS depth stay off
     this path so selection overhead can stay below the algorithm gap.
+    Feasibility comes from the cheap weight stats, not a second edge scan.
     """
     t0 = time.perf_counter()
     if graph.unweighted:
@@ -69,14 +80,17 @@ def cheap_gated_select(graph: GraphInstance) -> tuple[str, dict[str, float], flo
         feats: dict[str, float] = {}
     else:
         feats = extract_cheap(graph)
-        chosen = rule_based(graph, feats)
-        names = feasible(graph)
-        if chosen not in names:
-            chosen = fixed_baseline(graph)
-        if "dijkstra_heap" in names and chosen != "dijkstra_heap":
-            # Keep the non-heap choice only in the regimes the hand rule already trusts.
-            if chosen not in {"bfs", "dial", "bellman_ford"}:
-                chosen = "dijkstra_heap"
+        if feats["weight_min"] < 0:
+            chosen = "bellman_ford"
+        elif (
+            feats["weight_integer"]
+            and feats["weight_bound"] <= 2
+            and feats["average_degree"] <= 8
+            and feats["density"] < 0.08
+        ):
+            chosen = "dial"
+        else:
+            chosen = "dijkstra_heap"
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return chosen, feats, elapsed_ms
 
