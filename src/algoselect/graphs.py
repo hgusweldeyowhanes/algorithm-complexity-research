@@ -184,6 +184,29 @@ def load_edge_list(path: str, *, graph_id: str = "edge-list") -> GraphInstance:
     return graph
 
 
+def query_source(graph: GraphInstance) -> int:
+    """Stable source vertex that is not always node 0."""
+    if graph.n <= 1:
+        return 0
+    return (graph.seed * 17 + graph.n) % graph.n
+
+
+def with_isolates(graph: GraphInstance, extra: int = 6) -> GraphInstance:
+    """Append isolated vertices so the source can sit outside the giant component."""
+    n = graph.n + extra
+    adj = [list(nbrs) for nbrs in graph.adj] + [[] for _ in range(extra)]
+    return GraphInstance(
+        graph_id=f"{graph.graph_id}-iso",
+        family=graph.family,
+        seed=graph.seed,
+        n=n,
+        adj=adj,
+        edges=list(graph.edges),
+        unweighted=graph.unweighted,
+        notes="isolated vertices appended",
+    )
+
+
 def portfolio(*, seed: int = 1) -> list[GraphInstance]:
     """Local-PC portfolio sized so algorithms diverge: sparse, dense, low-C, unweighted."""
     graphs: list[GraphInstance] = []
@@ -214,4 +237,11 @@ def portfolio(*, seed: int = 1) -> list[GraphInstance]:
         degree = max(20.0, 0.55 * (n - 1))
         graphs.append(erdos_renyi(n, degree, seed=seed, weight_hi=10))
         graphs.append(erdos_renyi(n, degree, seed=seed + 11, weight_hi=10))
+    # Large integer bound: Dial stays feasible, but V*C makes heap the better choice.
+    for n in (120, 250):
+        graphs.append(erdos_renyi(n, 4, seed=seed + 13, weight_hi=400))
+        graphs.append(barabasi_albert(n, 4, seed=seed + 13, weight_hi=400))
+    # Disconnected: isolated vertices change component counts without changing the task.
+    graphs.append(with_isolates(erdos_renyi(80, 4, seed=seed + 19, weight_hi=20)))
+    graphs.append(with_isolates(erdos_renyi(200, 4, seed=seed + 19, weight_hi=20)))
     return graphs

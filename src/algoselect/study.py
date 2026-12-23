@@ -24,10 +24,20 @@ from algoselect.features import (
     timed_extract_cheap,
     vector,
 )
-from algoselect.graphs import GraphInstance, load_edge_list, portfolio
-from algoselect.learn import ForestLog, LinearLog, MedianBaseline, Score, TreeClassifier, loglog_slope, score
+from algoselect.graphs import GraphInstance, load_edge_list, portfolio, query_source
+from algoselect.learn import (
+    ForestLog,
+    LinearLog,
+    MedianBaseline,
+    Score,
+    TreeClassifier,
+    classification_report,
+    loglog_slope,
+    score,
+)
 from algoselect.selection import (
     cheap_gated_select,
+    cost_aware_select,
     design_row,
     fixed_baseline,
     gated_predict_then_select,
@@ -36,6 +46,10 @@ from algoselect.selection import (
     predict_then_select,
     rule_based,
 )
+
+REPEATS = 5
+QUERY_BATCH = 8
+HELD_OUT_FAMILIES = ("geometric", "barabasi_albert", "watts_strogatz", "grid")
 
 
 
@@ -49,21 +63,32 @@ class Case:
     runtime: dict[str, float]
     memory: dict[str, float]
     correct: dict[str, bool]
+    runtime_iqr: dict[str, float] = field(default_factory=dict)
+    source: int = 0
     rows: list[Observation] = field(default_factory=list)
 
 
-def build_cases(graphs: list[GraphInstance], repeats: int = 2) -> list[Case]:
+def _iqr(values: list[float]) -> float:
+    if len(values) < 2:
+        return 0.0
+    q1, _median, q3 = statistics.quantiles(values, n=4, method="inclusive")
+    return q3 - q1
+
+
+def build_cases(graphs: list[GraphInstance], repeats: int = REPEATS) -> list[Case]:
     cases: list[Case] = []
     for graph in graphs:
+        source = query_source(graph)
         feats, feature_ms = timed_extract(graph)
         cheap_feats, cheap_feature_ms = timed_extract_cheap(graph)
-        rows = benchmark_graph(graph, repeats=repeats)
+        rows = benchmark_graph(graph, repeats=repeats, source=source)
         grouped: dict[str, list[Observation]] = defaultdict(list)
         for row in rows:
             grouped[row.algorithm].append(row)
         runtime = {name: statistics.median(r.runtime_ms for r in items) for name, items in grouped.items()}
         memory = {name: statistics.median(r.peak_memory_kb for r in items) for name, items in grouped.items()}
         correct = {name: all(r.correct for r in items) for name, items in grouped.items()}
+        runtime_iqr = {name: _iqr([r.runtime_ms for r in items]) for name, items in grouped.items()}
         cases.append(
             Case(
                 graph,
@@ -74,6 +99,8 @@ def build_cases(graphs: list[GraphInstance], repeats: int = 2) -> list[Case]:
                 runtime,
                 memory,
                 correct,
+                runtime_iqr,
+                source,
                 rows,
             )
         )
@@ -129,7 +156,18 @@ def _summarize_selector(
         "median_baseline_ms": statistics.median(base_times) if base_times else 0.0,
         "speedup": (statistics.median(base_times) / statistics.median(chosen)) if chosen and statistics.median(chosen) else 0.0,
         "median_regret": statistics.median(regrets) if regrets else 0.0,
+        "mean_regret": (sum(regrets) / len(regrets)) if regrets else 0.0,
         "median_e2e_ms": statistics.median(e2e) if e2e else 0.0,
+        "median_e2e_batch_ms": statistics.median(
+            [(item - got) + QUERY_BATCH * got for item, got in zip(e2e, chosen)]
+        )
+        if chosen
+        else 0.0,
+        "runtime_iqr_ms": statistics.median(
+            [case.runtime_iqr.get(algo, 0.0) for case, algo, _infer, _feat in pairs]
+        )
+        if pairs
+        else 0.0,
         "oracle_median_ms": statistics.median(oracle_times) if oracle_times else 0.0,
     }
 
@@ -145,6 +183,8 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
     mem_models = _fit_trio(train, feature_names, "memory")
     linear_time = time_models[1]
     linear_mem = mem_models[1]
+    cheap_time = LinearLog().fit(*_xy(train, CHEAP, "runtime"))
+    train_overhead = statistics.median(c.cheap_feature_ms for c in train) if train else 0.0
     Xc, yc = [], []
     for case in train:
         Xc.append(vector(case.feats, feature_names))
@@ -157,6 +197,7 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
         "predict_then_select": [],
         "gated_predict_then_select": [],
         "cheap_gated": [],
+        "cost_aware": [],
         "decision_tree": [],
         "memory_constrained": [],
         "oracle": [],
@@ -175,6 +216,10 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
         infer = (time.perf_counter() - t0) * 1000.0
         buckets["cheap_gated"].append((case, cheap_choice, 0.0, infer))
         t0 = time.perf_counter()
+        aware = cost_aware_select(cheap_time, case.graph, CHEAP, train_overhead)
+        infer = (time.perf_counter() - t0) * 1000.0
+        buckets["cost_aware"].append((case, aware, 0.0, infer))
+        t0 = time.perf_counter()
         gated = gated_predict_then_select(
             linear_time, case.graph, case.feats, feature_names, case.feature_ms
         )
@@ -192,17 +237,57 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
         buckets["memory_constrained"].append((case, constrained, infer, case.feature_ms))
         buckets["oracle"].append((case, oracle(case.runtime), 0.0, 0.0))
     no_overhead = {"fixed_dijkstra_heap", "oracle"}
-    return [
+    summary = [
         _summarize_selector(name, pairs, include_overhead=name not in no_overhead)
         for name, pairs in buckets.items()
     ]
+    truth = [oracle(case.runtime) for case in test]
+    predicted = [algo for _case, algo, _infer, _feat in buckets["decision_tree"]]
+    report = classification_report(truth, predicted)
+    for row in summary:
+        if row["selector"] == "decision_tree":
+            row["accuracy"] = report["accuracy"]
+            row["macro_f1"] = report["macro_f1"]
+    return summary
+
+
+def family_holdout(cases: list[Case]) -> list[dict[str, float]]:
+    """Train on the other familiar families and score one held-out family."""
+    rows = []
+    for family in HELD_OUT_FAMILIES:
+        train = [
+            c
+            for c in cases
+            if c.graph.family not in {family, "edge_list"} and c.graph.n < SIZE_SPLIT
+        ]
+        test = [c for c in cases if c.graph.family == family]
+        if len(train) < 4 or not test:
+            continue
+        summary = evaluate_selectors(train, test, FULL)
+        fixed = next(r for r in summary if r["selector"] == "fixed_dijkstra_heap")
+        aware = next(r for r in summary if r["selector"] == "cost_aware")
+        learned = next(r for r in summary if r["selector"] == "predict_then_select")
+        rows.append({
+            "family": family,
+            "graphs": float(len(test)),
+            "fixed_e2e_ms": fixed["median_e2e_ms"],
+            "cost_aware_e2e_ms": aware["median_e2e_ms"],
+            "learned_regret": learned["median_regret"],
+            "cost_aware_regret": aware["median_regret"],
+        })
+    return rows
 
 
 
 def growth_table(cases: list[Case]) -> list[dict]:
     focused = [
         c for c in cases
-        if c.graph.family == "erdos_renyi" and not c.graph.unweighted and abs(c.feats["average_degree"] - 4) < 1.5
+        if (
+            c.graph.family == "erdos_renyi"
+            and not c.graph.unweighted
+            and not c.graph.graph_id.endswith("-iso")
+            and abs(c.feats["average_degree"] - 4) < 1.5
+        )
     ]
     by_algo: dict[str, list[Case]] = defaultdict(list)
     for case in focused:
@@ -320,13 +405,14 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
 
     def sel_table(rows: list[dict]) -> str:
         lines = [
-            "| Selector | Graphs | Median ms | Speedup vs heap | Regret vs oracle | End-to-end ms |",
-            "|----------|--------|-----------|-----------------|------------------|---------------|",
+            "| Selector | Graphs | Median ms | IQR ms | Speedup vs heap | Regret vs oracle | End-to-end ms | Batch e2e ms |",
+            "|----------|--------|-----------|--------|-----------------|------------------|---------------|--------------|",
         ]
         for row in rows:
             lines.append(
                 f"| {row['selector']} | {int(row['graphs'])} | {row['median_runtime_ms']:.3f} | "
-                f"{row['speedup']:.2f} | {row['median_regret']:.2f} | {row['median_e2e_ms']:.3f} |"
+                f"{row['runtime_iqr_ms']:.3f} | {row['speedup']:.2f} | {row['median_regret']:.2f} | "
+                f"{row['median_e2e_ms']:.3f} | {row['median_e2e_batch_ms']:.3f} |"
             )
         return "\n".join(lines)
 
@@ -355,10 +441,21 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
     learned = next(r for r in inst_sel if r["selector"] == "predict_then_select")
     gated = next(r for r in inst_sel if r["selector"] == "gated_predict_then_select")
     cheap = next(r for r in inst_sel if r["selector"] == "cheap_gated")
+    aware = next(r for r in inst_sel if r["selector"] == "cost_aware")
+    tree = next(r for r in inst_sel if r["selector"] == "decision_tree")
     oracle_row = next(r for r in inst_sel if r["selector"] == "oracle")
     h3 = learned["median_runtime_ms"] < fixed["median_runtime_ms"]
-    h6 = cheap["median_e2e_ms"] < fixed["median_e2e_ms"]
-    gap = oracle_row["median_runtime_ms"] < fixed["median_runtime_ms"] * 0.98
+    h6 = aware["median_e2e_ms"] < fixed["median_e2e_ms"]
+    hold_lines = [
+        "| Held-out family | Graphs | Fixed e2e ms | Cost-aware e2e ms | Learned regret | Cost-aware regret |",
+        "|-----------------|--------|--------------|-------------------|----------------|-------------------|",
+    ]
+    for row in study["family_holdout"]:
+        hold_lines.append(
+            f"| {row['family']} | {int(row['graphs'])} | {row['fixed_e2e_ms']:.3f} | "
+            f"{row['cost_aware_e2e_ms']:.3f} | {row['learned_regret']:.2f} | {row['cost_aware_regret']:.2f} |"
+        )
+    gap = fixed["mean_regret"] > 1.02
     fam = study["family_selection"]
     fam_learned = next(r for r in fam if r["selector"] == "predict_then_select")
     h4 = fam_learned["median_regret"] > learned["median_regret"]
@@ -369,13 +466,14 @@ Measured study for the handbook *Machine Learning-Based Algorithmic Complexity P
 
 - Python {sys.version.split()[0]} on {platform.system()} {platform.release()}
 - CPU count: {os.cpu_count()}
-- Graphs: Erdős–Rényi, Barabási–Albert, Watts–Strogatz, random geometric, grid, dense ER, low weight-bound sparse graphs, unweighted ER, and `data/raw/sample_edge_list.txt`
+- Graphs: Erdős–Rényi, Barabási–Albert, Watts–Strogatz, random geometric, grid, dense ER, low and high weight-bound sparse graphs, disconnected graphs, unweighted ER, and held-out edge lists in `data/raw/`
 - Feasible set: BFS only when every weight is 1; heap Dijkstra, array Dijkstra, and Dial on nonnegative integer weights; Bellman–Ford on every graph in this set
-- Splits are by graph instance. Train/test under {SIZE_SPLIT} vertices; size shift uses graphs with at least {SIZE_SPLIT} vertices. Repeated timings of the same graph stay together.
+- Splits are by graph instance. Train/test under {SIZE_SPLIT} vertices; size shift uses graphs with at least {SIZE_SPLIT} vertices. Each graph is queried from a seed-derived source, not always vertex 0. Algorithm order is shuffled. Repeated timings of the same graph stay together.
+- Timing uses {REPEATS} repetitions. Batch end-to-end time charges feature extraction once and then solves {QUERY_BATCH} queries.
 
 ## Abstract
 
-The question is whether graph features can predict the runtime and memory of feasible shortest-path algorithms well enough to choose one that beats a fixed Dijkstra implementation, after feature-extraction cost. On this machine, the best runtime model {"beat" if h1 else "did not beat"} a median baseline on unseen instances from familiar families ({best_runtime.name}, R² {best_runtime.r2:.2f}). Predict-then-select {"reduced" if h3 else "did not reduce"} median runtime versus always using binary-heap Dijkstra. The cheap gate {"beat" if h6 else "did not beat"} fixed heap on end-to-end time. The oracle {"beat" if gap else "did not beat"} fixed heap on the instance split, so a selection gap {"exists" if gap else "is still absent"}. Held-out geometric graphs were {"harder" if h4 else "not harder"} than new instances of familiar families, measured by selection regret.
+The question is whether graph features can predict the runtime and memory of feasible shortest-path algorithms well enough to choose one that beats a fixed Dijkstra implementation, after feature-extraction cost. On this machine, the best runtime model {"beat" if h1 else "did not beat"} a median baseline on unseen instances from familiar families ({best_runtime.name}, R² {best_runtime.r2:.2f}). Predict-then-select {"reduced" if h3 else "did not reduce"} median runtime versus always using binary-heap Dijkstra. The cost-aware selector {"beat" if h6 else "did not beat"} fixed heap on end-to-end time. The oracle {"beat" if gap else "did not beat"} fixed heap on the instance split, measured by mean fixed-baseline regret, so a selection gap {"exists" if gap else "is still absent"}. Held-out geometric graphs were {"harder" if h4 else "not harder"} than new instances of familiar families, measured by selection regret.
 
 ## 1. Algorithms and complexity evidence
 
@@ -421,11 +519,17 @@ Speedup is median fixed-heap runtime divided by median selected runtime. Regret 
 
 {sel_table(study['transfer_selection'])}
 
-**RQ4 / H3.** Predict-then-select versus always using heap Dijkstra on the instance split: {"supported" if h3 else "not supported"} (selected median {learned['median_runtime_ms']:.3f} ms, fixed {fixed['median_runtime_ms']:.3f} ms, regret {learned['median_regret']:.2f}). Gated predict-then-select end-to-end {gated['median_e2e_ms']:.3f} ms versus fixed {fixed['median_e2e_ms']:.3f} ms. Cheap gate end-to-end {cheap['median_e2e_ms']:.3f} ms, regret {cheap['median_regret']:.2f}.
+### Family holdout
 
-**RQ5 / H4.** Familiar-instance regret {learned['median_regret']:.2f} versus geometric-family regret {fam_learned['median_regret']:.2f}. {"Supported: the new family is harder." if h4 else "Not supported on this run: the held-out family was not harder by regret."}
+Each row trains on the other familiar families with fewer than {SIZE_SPLIT} vertices and tests every graph of the held-out family.
 
-**RQ6.** Compare end-to-end milliseconds with the fixed selector, which pays no feature cost. This run: cheap gate {"beat" if h6 else "did not beat"} fixed heap ({cheap['median_e2e_ms']:.3f} ms vs {fixed['median_e2e_ms']:.3f} ms). The cheap gate skips clustering, components, and BFS depth. Unweighted graphs take BFS with no feature pass. Weighted graphs extract `{', '.join(CHEAP)}` and keep heap Dijkstra unless the hand rule names Dial or Bellman–Ford.
+{chr(10).join(hold_lines)}
+
+**RQ4 / H3.** Predict-then-select versus always using heap Dijkstra on the instance split: {"supported" if h3 else "not supported"} (selected median {learned['median_runtime_ms']:.3f} ms, fixed {fixed['median_runtime_ms']:.3f} ms, regret {learned['median_regret']:.2f}). Decision-tree label accuracy {tree.get('accuracy', 0.0):.2f}, macro F1 {tree.get('macro_f1', 0.0):.2f}. Gated predict-then-select end-to-end {gated['median_e2e_ms']:.3f} ms versus fixed {fixed['median_e2e_ms']:.3f} ms. Cheap gate end-to-end {cheap['median_e2e_ms']:.3f} ms, regret {cheap['median_regret']:.2f}.
+
+**RQ5 / H4.** Familiar-instance regret {learned['median_regret']:.2f} versus geometric-family regret {fam_learned['median_regret']:.2f}. {"Supported: the new family is harder." if h4 else "Not supported on this run: the held-out family was not harder by regret."} The family-holdout table repeats the test for Barabási–Albert, Watts–Strogatz, grid, and geometric graphs.
+
+**RQ6.** Compare end-to-end milliseconds with the fixed selector, which pays no feature cost. This run: cost-aware selection {"beat" if h6 else "did not beat"} fixed heap ({aware['median_e2e_ms']:.3f} ms vs {fixed['median_e2e_ms']:.3f} ms). Batch end-to-end over {QUERY_BATCH} queries: cost-aware {aware['median_e2e_batch_ms']:.3f} ms, fixed {fixed['median_e2e_batch_ms']:.3f} ms. Mean fixed-baseline regret on the instance split is {fixed['mean_regret']:.2f}. The cost-aware selector keeps heap Dijkstra unless a cheap model, trained on `{', '.join(CHEAP)}`, predicts that BFS, Dial, or Bellman–Ford saves more than the measured cheap-feature time.
 
 The rule is: BFS on unweighted graphs; Dial when the weight bound is at most 2, average degree at most 8, and density under 0.08; otherwise heap Dijkstra. Array Dijkstra stays in the feasible set for learning but is not chosen by the hand rule on this CPython harness. The memory-constrained selector refuses an algorithm whose predicted memory exceeds heap Dijkstra's predicted memory. Full-feature predict-then-select remains the research selector; its end-to-end time still includes clustering and BFS depth.
 
@@ -438,27 +542,29 @@ The rule is: BFS on unweighted graphs; Dial when the weight bound is at most 2, 
 ## 5. Threats to validity
 
 - Graph sizes stay in the low hundreds of vertices so Bellman–Ford and array Dijkstra finish on one PC. Slopes can change at DIMACS scale.
-- Two repetitions, not 30. Medians are stable only for large gaps.
-- The sample edge list is a toy file in this repo, not Network Repository or the DIMACS challenge.
+- {REPEATS} repetitions, not 30. The IQR column shows how wide the timing noise is.
+- Held-out edge lists in `data/raw/` are small stand-ins, not Network Repository or the DIMACS challenge.
+- Negative undirected weights are omitted: an undirected negative edge is a negative cycle of length 2.
 - BFS is a different problem (hop count). It enters the feasible set only for unit weights, where hop count and weighted distance coincide.
 - Full feature extraction uses one BFS for depth and a sampled clustering pass. The cheap gate skips those passes. Neither path computes all-pairs weighted distances.
 - No second machine was available.
 
 ## 6. Conclusion
 
-The portfolio mixes sparse, dense, low weight-bound, and unweighted graphs so the oracle can beat fixed heap Dijkstra. Full-feature selection can win on algorithm time and still lose after clustering and BFS depth. The cheap gate keeps heap Dijkstra as the default and pays a counts-and-weights check only when the graph is weighted. The same pipeline is the one to rerun when a sampled real network is dropped in as an edge list.
+The portfolio mixes sparse, dense, low and high weight-bound, disconnected, and unweighted graphs so the oracle can beat fixed heap Dijkstra. Full-feature selection can win on algorithm time and still lose after clustering and BFS depth. The cost-aware selector keeps heap Dijkstra unless the predicted saving is larger than the cheap-feature cost. Batch queries charge that feature cost once. The same pipeline is the one to rerun when a sampled real network is dropped in as an edge list.
 """
     path = out_dir / "PAPER.md"
     path.write_text(text, encoding="utf-8")
     return path
 
 
-def execute(out_dir: Path, seed: int = 1) -> Path:
+def execute(out_dir: Path, seed: int = 1, repeats: int = REPEATS) -> Path:
     graphs = portfolio(seed=seed) + portfolio(seed=seed + 1)
-    sample = Path(__file__).resolve().parents[2] / "data" / "raw" / "sample_edge_list.txt"
-    if sample.exists():
-        graphs.append(load_edge_list(str(sample), graph_id="sample-edge-list"))
-    cases = build_cases(graphs, repeats=2)
+    raw_dir = Path(__file__).resolve().parents[2] / "data" / "raw"
+    if raw_dir.exists():
+        for path in sorted(raw_dir.glob("*.txt")):
+            graphs.append(load_edge_list(str(path), graph_id=path.stem))
+    cases = build_cases(graphs, repeats=repeats)
     bad = [c.graph.graph_id for c in cases if not all(c.correct.values())]
     if bad:
         raise RuntimeError(f"correctness failed: {bad}")
@@ -474,6 +580,7 @@ def execute(out_dir: Path, seed: int = 1) -> Path:
         "size_selection": evaluate_selectors(train, size_test, FULL),
         "family_selection": evaluate_selectors(train, family_test, FULL),
         "transfer_selection": evaluate_selectors(train, transfer or instance_test[:1], FULL),
+        "family_holdout": family_holdout(cases),
         "ablation": ablation(train, instance_test),
         "importance": permutation_importance(train, instance_test),
     }

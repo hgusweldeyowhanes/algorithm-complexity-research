@@ -11,9 +11,10 @@ from algoselect.algorithms import (
     dijkstra_heap,
 )
 from algoselect.benchmark import feasible, results_match, run_algorithm
-from algoselect.features import CHEAP, FULL, extract, extract_cheap
-from algoselect.graphs import GraphInstance, erdos_renyi, grid_graph, portfolio
-from algoselect.selection import cheap_gated_select, design_row, rule_based
+from algoselect.features import CHEAP, FULL, extract, extract_cheap, vector
+from algoselect.graphs import GraphInstance, erdos_renyi, grid_graph, portfolio, query_source
+from algoselect.learn import classification_report
+from algoselect.selection import cheap_gated_select, cost_aware_select, design_row, rule_based
 from algoselect.study import SIZE_SPLIT
 
 
@@ -129,3 +130,50 @@ def test_cheap_gate_skips_dial_for_fractional_weights():
     chosen, feats, _ms = cheap_gated_select(graph)
     assert feats["weight_integer"] == 0.0
     assert chosen == "dijkstra_heap"
+
+
+def test_query_source_is_stable_and_not_always_zero():
+    graph = erdos_renyi(40, 3, seed=4)
+    assert query_source(graph) == query_source(graph)
+    sources = {query_source(erdos_renyi(40, 3, seed=s)) for s in range(1, 12)}
+    assert sources != {0}
+
+
+def test_portfolio_includes_high_bound_and_isolates():
+    graphs = portfolio(seed=1)
+    high = [g for g in graphs if extract_cheap(g)["weight_bound"] >= 100]
+    isolated = [g for g in graphs if g.graph_id.endswith("-iso")]
+    assert high and isolated
+    assert extract(isolated[0])["isolated_nodes"] >= 6
+    chosen, _feats, _ms = cheap_gated_select(high[0])
+    assert chosen == "dijkstra_heap"
+
+
+def test_cost_aware_keeps_heap_when_predicted_saving_is_below_overhead():
+    graph = erdos_renyi(30, 4, seed=2, weight_hi=2)
+    feats = extract_cheap(graph)
+    # A model that always predicts the same runtime cannot show a saving.
+    class Flat:
+        def predict(self, rows):
+            return [1.0] * len(rows)
+
+    assert cost_aware_select(Flat(), graph, CHEAP, overhead_ms=0.01) == "dijkstra_heap"
+    unweighted = erdos_renyi(20, 3, seed=1, unweighted=True)
+    assert cost_aware_select(Flat(), unweighted, CHEAP, overhead_ms=10.0) == "bfs"
+    assert feats["unit_weight_fraction"] >= 0.0
+
+
+def test_model_vector_log_scales_weight_bounds_only():
+    graph = erdos_renyi(20, 3, seed=1, weight_hi=400)
+    feats = extract_cheap(graph)
+    raw = feats["weight_bound"]
+    logged = vector(feats, ("weight_bound", "vertices"))
+    assert raw > 10
+    assert logged[0] < raw
+    assert logged[1] == feats["vertices"]
+
+
+def test_classification_report_scores_a_perfect_labeling():
+    report = classification_report(["bfs", "dial", "bfs"], ["bfs", "dial", "bfs"])
+    assert report["accuracy"] == 1.0
+    assert report["macro_f1"] == 1.0

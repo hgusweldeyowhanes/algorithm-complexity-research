@@ -1,6 +1,7 @@
 """Feasibility, timing, and memory measurement. Timing and memory are separate calls."""
 from __future__ import annotations
 
+import random
 import time
 import tracemalloc
 from dataclasses import dataclass
@@ -87,15 +88,18 @@ class Observation:
     runtime_ms: float
     peak_memory_kb: float
     correct: bool
+    source: int = 0
 
 
-def benchmark_graph(graph: GraphInstance, *, repeats: int = 2, source: int = 0) -> list[Observation]:
+def benchmark_graph(graph: GraphInstance, *, repeats: int = 5, source: int = 0) -> list[Observation]:
     names = feasible(graph)
     reference_name = "dijkstra_heap" if "dijkstra_heap" in names else names[0]
     reference = run_algorithm(reference_name, graph, source)
     # BFS hop counts are a different task; compare them only to themselves.
+    order = list(names)
+    random.Random(graph.seed + source).shuffle(order)
     rows: list[Observation] = []
-    for name in names:
+    for name in order:
         distances = run_algorithm(name, graph, source)
         if name == "bfs":
             correct = results_match(distances, bfs_shortest_paths(graph.adj, source))
@@ -118,6 +122,7 @@ def benchmark_graph(graph: GraphInstance, *, repeats: int = 2, source: int = 0) 
                     runtime_ms=sample,
                     peak_memory_kb=peak,
                     correct=correct,
+                    source=source,
                 )
             )
     return rows
