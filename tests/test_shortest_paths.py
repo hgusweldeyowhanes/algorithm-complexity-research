@@ -4,9 +4,9 @@ import pytest
 
 from algoselect.algorithms import bellman_ford, bfs_shortest_paths, dial, dijkstra_array, dijkstra_heap
 from algoselect.benchmark import feasible, results_match, run_algorithm
-from algoselect.features import FULL, extract
+from algoselect.features import CHEAP, FULL, extract, extract_cheap
 from algoselect.graphs import erdos_renyi, grid_graph, portfolio
-from algoselect.selection import rule_based
+from algoselect.selection import cheap_gated_select, rule_based
 
 
 def _path_graph():
@@ -53,6 +53,11 @@ def test_generated_graph_is_correct_and_features_are_structural():
     assert set(FULL) <= set(feats)
     assert "runtime_ms" not in feats
     assert feats["vertices"] == 25
+    cheap = extract_cheap(graph)
+    assert set(CHEAP) <= set(cheap)
+    assert "clustering" not in cheap
+    assert "bfs_depth" not in cheap
+    assert cheap["vertices"] == 25
 
 
 def test_unweighted_admits_bfs_and_grid_connects():
@@ -73,3 +78,12 @@ def test_portfolio_covers_selection_regimes():
     assert dense and unweighted and low_c
     assert rule_based(unweighted[0], extract(unweighted[0])) == "bfs"
     assert rule_based(low_c[0], extract(low_c[0])) == "dial"
+    chosen, _feats, cheap_ms = cheap_gated_select(unweighted[0])
+    assert chosen == "bfs"
+    assert cheap_ms >= 0.0
+    chosen, cheap_feats, _ms = cheap_gated_select(low_c[0])
+    assert chosen == "dial"
+    assert set(CHEAP) <= set(cheap_feats)
+    weighted = next(g for g in graphs if not g.unweighted and extract_cheap(g)["weight_bound"] > 2)
+    chosen, _feats, _ms = cheap_gated_select(weighted)
+    assert chosen == "dijkstra_heap"

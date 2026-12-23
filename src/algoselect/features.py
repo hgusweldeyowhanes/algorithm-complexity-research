@@ -37,6 +37,16 @@ WEIGHTS = (
 )
 BASIC_COUNTS = ("vertices", "edges")
 FULL = STRUCTURAL + WEIGHTS
+# Counts and weights only. Enough for the cheap gate; skips clustering, components, and BFS.
+CHEAP = (
+    "vertices",
+    "edges",
+    "density",
+    "average_degree",
+    "weight_min",
+    "weight_max",
+    "weight_bound",
+)
 
 
 def _components(adj: list[list[tuple[int, int]]]) -> tuple[int, int, int]:
@@ -154,9 +164,35 @@ def extract(graph: GraphInstance) -> dict[str, float]:
     }
 
 
+def extract_cheap(graph: GraphInstance) -> dict[str, float]:
+    """Degree and weight stats for algorithm selection. No clustering or BFS."""
+    n = graph.n
+    undirected = graph.m_undirected
+    degrees = [len(nbrs) for nbrs in graph.adj]
+    weights = [w for _u, _v, w in graph.edges[::2]] or [0]
+    max_possible = n * (n - 1) / 2
+    density = undirected / max_possible if max_possible else 0.0
+    avg = sum(degrees) / n if n else 0.0
+    return {
+        "vertices": float(n),
+        "edges": float(undirected),
+        "density": density,
+        "average_degree": avg,
+        "weight_min": float(min(weights)),
+        "weight_max": float(max(weights)),
+        "weight_bound": float(max(weights)),
+    }
+
+
 def timed_extract(graph: GraphInstance) -> tuple[dict[str, float], float]:
     t0 = time.perf_counter()
     feats = extract(graph)
+    return feats, (time.perf_counter() - t0) * 1000.0
+
+
+def timed_extract_cheap(graph: GraphInstance) -> tuple[dict[str, float], float]:
+    t0 = time.perf_counter()
+    feats = extract_cheap(graph)
     return feats, (time.perf_counter() - t0) * 1000.0
 
 

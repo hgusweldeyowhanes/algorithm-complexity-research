@@ -30,9 +30,9 @@ Graph families are Erdős–Rényi, Barabási–Albert, Watts–Strogatz, random
 src/algoselect/
   algorithms.py   shortest paths
   graphs.py       generators and edge-list loader
-  features.py     structure and weights (no weighted all-pairs)
+  features.py     full structure/weights, plus a cheap counts-and-weights extract
   benchmark.py    feasibility, timing, tracemalloc
   learn.py        median, linear, forest, decision tree
-  selection.py    fixed, rule, predict-then-select, memory cap, oracle
+  selection.py    fixed, rule, cheap gate, predict-then-select, memory cap, oracle
   study.py        experiments and PAPER.md
 ```
