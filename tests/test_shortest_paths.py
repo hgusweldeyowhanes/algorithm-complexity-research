@@ -2,11 +2,19 @@ from math import inf
 
 import pytest
 
-from algoselect.algorithms import bellman_ford, bfs_shortest_paths, dial, dijkstra_array, dijkstra_heap
+from algoselect.algorithms import (
+    ALGORITHMS,
+    bellman_ford,
+    bfs_shortest_paths,
+    dial,
+    dijkstra_array,
+    dijkstra_heap,
+)
 from algoselect.benchmark import feasible, results_match, run_algorithm
 from algoselect.features import CHEAP, FULL, extract, extract_cheap
-from algoselect.graphs import erdos_renyi, grid_graph, portfolio
-from algoselect.selection import cheap_gated_select, rule_based
+from algoselect.graphs import GraphInstance, erdos_renyi, grid_graph, portfolio
+from algoselect.selection import cheap_gated_select, design_row, rule_based
+from algoselect.study import SIZE_SPLIT
 
 
 def _path_graph():
@@ -86,4 +94,38 @@ def test_portfolio_covers_selection_regimes():
     assert set(CHEAP) <= set(cheap_feats)
     weighted = next(g for g in graphs if not g.unweighted and extract_cheap(g)["weight_bound"] > 2)
     chosen, _feats, _ms = cheap_gated_select(weighted)
+    assert chosen == "dijkstra_heap"
+
+
+def test_size_shift_train_band_spans_several_sizes():
+    graphs = portfolio(seed=1) + portfolio(seed=2)
+    familiar = [g for g in graphs if g.family not in {"geometric", "edge_list"}]
+    train_sizes = {g.n for g in familiar if g.n < SIZE_SPLIT}
+    test_sizes = {g.n for g in familiar if g.n >= SIZE_SPLIT}
+    assert len(train_sizes) >= 3
+    assert test_sizes and min(test_sizes) > max(train_sizes)
+
+
+def test_design_row_gives_each_algorithm_its_own_size_slope():
+    small = extract_cheap(erdos_renyi(50, 4, seed=1))
+    large = extract_cheap(erdos_renyi(400, 4, seed=1))
+    names = ("density",)
+    k = len(ALGORITHMS)
+    for algo in ("dijkstra_heap", "dijkstra_array"):
+        i = ALGORITHMS.index(algo)
+        row_small = design_row(small, names, algo)
+        row_large = design_row(large, names, algo)
+        assert len(row_small) == len(names) + 3 * k
+        log_v = slice(len(names) + k, len(names) + 2 * k)
+        assert [j for j, x in enumerate(row_large[log_v]) if x] == [i]
+        assert row_large[log_v][i] > row_small[log_v][i]
+
+
+def test_cheap_gate_skips_dial_for_fractional_weights():
+    adj = [[(1, 0.5)], [(0, 0.5), (2, 0.5)], [(1, 0.5)]]
+    edges = [(0, 1, 0.5), (1, 0, 0.5), (1, 2, 0.5), (2, 1, 0.5)]
+    graph = GraphInstance("frac", "edge_list", 0, 3, adj, edges)
+    assert "dial" not in feasible(graph)
+    chosen, feats, _ms = cheap_gated_select(graph)
+    assert feats["weight_integer"] == 0.0
     assert chosen == "dijkstra_heap"
