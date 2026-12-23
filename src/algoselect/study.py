@@ -13,10 +13,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from algoselect.benchmark import Observation, benchmark_graph, feasible
-from algoselect.features import BASIC_COUNTS, FULL, STRUCTURAL, WEIGHTS, timed_extract, vector
+from algoselect.features import (
+    BASIC_COUNTS,
+    CHEAP,
+    FULL,
+    STRUCTURAL,
+    WEIGHTS,
+    timed_extract,
+    timed_extract_cheap,
+    vector,
+)
 from algoselect.graphs import GraphInstance, load_edge_list, portfolio
 from algoselect.learn import ForestLog, LinearLog, MedianBaseline, Score, TreeClassifier, loglog_slope, score
 from algoselect.selection import (
+    cheap_gated_select,
     design_row,
     fixed_baseline,
     gated_predict_then_select,
@@ -33,6 +43,8 @@ class Case:
     graph: GraphInstance
     feats: dict[str, float]
     feature_ms: float
+    cheap_feats: dict[str, float]
+    cheap_feature_ms: float
     runtime: dict[str, float]
     memory: dict[str, float]
     correct: dict[str, bool]
@@ -43,6 +55,7 @@ def build_cases(graphs: list[GraphInstance], repeats: int = 2) -> list[Case]:
     cases: list[Case] = []
     for graph in graphs:
         feats, feature_ms = timed_extract(graph)
+        cheap_feats, cheap_feature_ms = timed_extract_cheap(graph)
         rows = benchmark_graph(graph, repeats=repeats)
         grouped: dict[str, list[Observation]] = defaultdict(list)
         for row in rows:
@@ -50,7 +63,19 @@ def build_cases(graphs: list[GraphInstance], repeats: int = 2) -> list[Case]:
         runtime = {name: statistics.median(r.runtime_ms for r in items) for name, items in grouped.items()}
         memory = {name: statistics.median(r.peak_memory_kb for r in items) for name, items in grouped.items()}
         correct = {name: all(r.correct for r in items) for name, items in grouped.items()}
-        cases.append(Case(graph, feats, feature_ms, runtime, memory, correct, rows))
+        cases.append(
+            Case(
+                graph,
+                feats,
+                feature_ms,
+                cheap_feats,
+                cheap_feature_ms,
+                runtime,
+                memory,
+                correct,
+                rows,
+            )
+        )
     return cases
 
 
@@ -80,20 +105,20 @@ def _choice_time(case: Case, algo: str) -> float:
 
 def _summarize_selector(
     name: str,
-    pairs: list[tuple[Case, str, float]],
+    pairs: list[tuple[Case, str, float, float]],
     *,
     include_overhead: bool,
 ) -> dict[str, float]:
-    """pairs: case, chosen algo, inference ms. Overhead is feature extraction plus inference."""
+    """pairs: case, chosen algo, inference ms, feature ms. Overhead is features plus inference."""
     base_times, chosen, oracle_times, e2e, regrets = [], [], [], [], []
-    for case, algo, infer_ms in pairs:
+    for case, algo, infer_ms, feature_ms in pairs:
         base = _choice_time(case, fixed_baseline(case.graph))
         got = _choice_time(case, algo)
         best = _choice_time(case, oracle(case.runtime))
         base_times.append(base)
         chosen.append(got)
         oracle_times.append(best)
-        extra = (case.feature_ms + infer_ms) if include_overhead else 0.0
+        extra = (feature_ms + infer_ms) if include_overhead else 0.0
         e2e.append(extra + got)
         regrets.append(got / best if best > 0 else 1.0)
     return {
@@ -130,34 +155,41 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
         "rule_based": [],
         "predict_then_select": [],
         "gated_predict_then_select": [],
+        "cheap_gated": [],
         "decision_tree": [],
         "memory_constrained": [],
         "oracle": [],
     }
     for case in test:
-        buckets["fixed_dijkstra_heap"].append((case, fixed_baseline(case.graph), 0.0))
-        buckets["rule_based"].append((case, rule_based(case.graph, case.feats), 0.0))
+        buckets["fixed_dijkstra_heap"].append((case, fixed_baseline(case.graph), 0.0, 0.0))
+        buckets["rule_based"].append(
+            (case, rule_based(case.graph, case.cheap_feats), 0.0, case.cheap_feature_ms)
+        )
         t0 = time.perf_counter()
         chosen = predict_then_select(linear_time, case.graph, case.feats, feature_names)
         infer = (time.perf_counter() - t0) * 1000.0
-        buckets["predict_then_select"].append((case, chosen, infer))
+        buckets["predict_then_select"].append((case, chosen, infer, case.feature_ms))
+        t0 = time.perf_counter()
+        cheap_choice, _cheap_feats, cheap_ms = cheap_gated_select(case.graph)
+        infer = (time.perf_counter() - t0) * 1000.0
+        buckets["cheap_gated"].append((case, cheap_choice, 0.0, infer))
         t0 = time.perf_counter()
         gated = gated_predict_then_select(
             linear_time, case.graph, case.feats, feature_names, case.feature_ms
         )
         infer = (time.perf_counter() - t0) * 1000.0
-        buckets["gated_predict_then_select"].append((case, gated, infer))
+        buckets["gated_predict_then_select"].append((case, gated, 0.0, infer))
         t0 = time.perf_counter()
         label = clf.predict([vector(case.feats, feature_names)])[0]
         infer = (time.perf_counter() - t0) * 1000.0
         if label not in feasible(case.graph):
             label = rule_based(case.graph, case.feats)
-        buckets["decision_tree"].append((case, label, infer))
+        buckets["decision_tree"].append((case, label, infer, case.feature_ms))
         t0 = time.perf_counter()
         constrained = memory_constrained(linear_time, linear_mem, case.graph, case.feats, feature_names)
         infer = (time.perf_counter() - t0) * 1000.0
-        buckets["memory_constrained"].append((case, constrained, infer))
-        buckets["oracle"].append((case, oracle(case.runtime), 0.0))
+        buckets["memory_constrained"].append((case, constrained, infer, case.feature_ms))
+        buckets["oracle"].append((case, oracle(case.runtime), 0.0, 0.0))
     no_overhead = {"fixed_dijkstra_heap", "oracle"}
     return [
         _summarize_selector(name, pairs, include_overhead=name not in no_overhead)
@@ -320,8 +352,10 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
     fixed = next(r for r in inst_sel if r["selector"] == "fixed_dijkstra_heap")
     learned = next(r for r in inst_sel if r["selector"] == "predict_then_select")
     gated = next(r for r in inst_sel if r["selector"] == "gated_predict_then_select")
+    cheap = next(r for r in inst_sel if r["selector"] == "cheap_gated")
     oracle_row = next(r for r in inst_sel if r["selector"] == "oracle")
     h3 = learned["median_runtime_ms"] < fixed["median_runtime_ms"]
+    h6 = cheap["median_e2e_ms"] < fixed["median_e2e_ms"]
     gap = oracle_row["median_runtime_ms"] < fixed["median_runtime_ms"] * 0.98
     fam = study["family_selection"]
     fam_learned = next(r for r in fam if r["selector"] == "predict_then_select")
@@ -339,7 +373,7 @@ Measured study for the handbook *Machine Learning-Based Algorithmic Complexity P
 
 ## Abstract
 
-The question is whether graph features can predict the runtime and memory of feasible shortest-path algorithms well enough to choose one that beats a fixed Dijkstra implementation, after feature-extraction cost. On this machine, the best runtime model {"beat" if h1 else "did not beat"} a median baseline on unseen instances from familiar families ({best_runtime.name}, R² {best_runtime.r2:.2f}). Predict-then-select {"reduced" if h3 else "did not reduce"} median runtime versus always using binary-heap Dijkstra. The oracle {"beat" if gap else "did not beat"} fixed heap on the instance split, so a selection gap {"exists" if gap else "is still absent"}. Held-out geometric graphs were {"harder" if h4 else "not harder"} than new instances of familiar families, measured by selection regret.
+The question is whether graph features can predict the runtime and memory of feasible shortest-path algorithms well enough to choose one that beats a fixed Dijkstra implementation, after feature-extraction cost. On this machine, the best runtime model {"beat" if h1 else "did not beat"} a median baseline on unseen instances from familiar families ({best_runtime.name}, R² {best_runtime.r2:.2f}). Predict-then-select {"reduced" if h3 else "did not reduce"} median runtime versus always using binary-heap Dijkstra. The cheap gate {"beat" if h6 else "did not beat"} fixed heap on end-to-end time. The oracle {"beat" if gap else "did not beat"} fixed heap on the instance split, so a selection gap {"exists" if gap else "is still absent"}. Held-out geometric graphs were {"harder" if h4 else "not harder"} than new instances of familiar families, measured by selection regret.
 
 ## 1. Algorithms and complexity evidence
 
@@ -367,7 +401,7 @@ Size shift: models trained on graphs with fewer than {SIZE_SPLIT} vertices, test
 
 ## 3. Algorithm selection
 
-Speedup is median fixed-heap runtime divided by median selected runtime. Regret is selected runtime divided by the oracle runtime for that graph; 1.0 means the selector matched the fastest measured algorithm. End-to-end time adds feature extraction and inference.
+Speedup is median fixed-heap runtime divided by median selected runtime. Regret is selected runtime divided by the oracle runtime for that graph; 1.0 means the selector matched the fastest measured algorithm. End-to-end time adds feature extraction and inference. Full structural features (`clustering`, components, BFS depth) stay on the research predictors. Selection that must beat heap Dijkstra uses a cheap gate: unweighted graphs take BFS from the graph flag; other graphs extract counts and weights only.
 
 ### Unseen instances, familiar families
 
@@ -385,13 +419,13 @@ Speedup is median fixed-heap runtime divided by median selected runtime. Regret 
 
 {sel_table(study['transfer_selection'])}
 
-**RQ4 / H3.** Predict-then-select versus always using heap Dijkstra on the instance split: {"supported" if h3 else "not supported"} (selected median {learned['median_runtime_ms']:.3f} ms, fixed {fixed['median_runtime_ms']:.3f} ms, regret {learned['median_regret']:.2f}). Gated predict-then-select end-to-end {gated['median_e2e_ms']:.3f} ms versus fixed {fixed['median_e2e_ms']:.3f} ms.
+**RQ4 / H3.** Predict-then-select versus always using heap Dijkstra on the instance split: {"supported" if h3 else "not supported"} (selected median {learned['median_runtime_ms']:.3f} ms, fixed {fixed['median_runtime_ms']:.3f} ms, regret {learned['median_regret']:.2f}). Gated predict-then-select end-to-end {gated['median_e2e_ms']:.3f} ms versus fixed {fixed['median_e2e_ms']:.3f} ms. Cheap gate end-to-end {cheap['median_e2e_ms']:.3f} ms, regret {cheap['median_regret']:.2f}.
 
 **RQ5 / H4.** Familiar-instance regret {learned['median_regret']:.2f} versus geometric-family regret {fam_learned['median_regret']:.2f}. {"Supported: the new family is harder." if h4 else "Not supported on this run: the held-out family was not harder by regret."}
 
-**RQ6.** Compare end-to-end milliseconds with the fixed selector, which pays no feature cost. Gated selection falls back to heap when predicted savings do not exceed feature extraction.
+**RQ6.** Compare end-to-end milliseconds with the fixed selector, which pays no feature cost. This run: cheap gate {"beat" if h6 else "did not beat"} fixed heap ({cheap['median_e2e_ms']:.3f} ms vs {fixed['median_e2e_ms']:.3f} ms). The cheap gate skips clustering, components, and BFS depth. Unweighted graphs take BFS with no feature pass. Weighted graphs extract `{', '.join(CHEAP)}` and keep heap Dijkstra unless the hand rule names Dial or Bellman–Ford.
 
-The rule is: BFS on unweighted graphs; Dial when the weight bound is at most 2, average degree at most 8, and density under 0.08; otherwise heap Dijkstra. Array Dijkstra stays in the feasible set for learning but is not chosen by the hand rule on this CPython harness. The memory-constrained selector refuses an algorithm whose predicted memory exceeds heap Dijkstra's predicted memory.
+The rule is: BFS on unweighted graphs; Dial when the weight bound is at most 2, average degree at most 8, and density under 0.08; otherwise heap Dijkstra. Array Dijkstra stays in the feasible set for learning but is not chosen by the hand rule on this CPython harness. The memory-constrained selector refuses an algorithm whose predicted memory exceeds heap Dijkstra's predicted memory. Full-feature predict-then-select remains the research selector; its end-to-end time still includes clustering and BFS depth.
 
 ## 4. Ablation
 
@@ -405,12 +439,12 @@ The rule is: BFS on unweighted graphs; Dial when the weight bound is at most 2, 
 - Two repetitions, not 30. Medians are stable only for large gaps.
 - The sample edge list is a toy file in this repo, not Network Repository or the DIMACS challenge.
 - BFS is a different problem (hop count). It enters the feasible set only for unit weights, where hop count and weighted distance coincide.
-- Feature extraction uses one BFS for depth and a sampled clustering pass. It does not compute all-pairs weighted distances.
+- Full feature extraction uses one BFS for depth and a sampled clustering pass. The cheap gate skips those passes. Neither path computes all-pairs weighted distances.
 - No second machine was available.
 
 ## 6. Conclusion
 
-The portfolio mixes sparse, dense, low weight-bound, and unweighted graphs so the oracle can beat fixed heap Dijkstra. Whether selection is worth its overhead still depends on that gap versus feature cost; gated predict-then-select falls back to heap when the predicted saving is too small. The same pipeline is the one to rerun when a sampled real network is dropped in as an edge list.
+The portfolio mixes sparse, dense, low weight-bound, and unweighted graphs so the oracle can beat fixed heap Dijkstra. Full-feature selection can win on algorithm time and still lose after clustering and BFS depth. The cheap gate keeps heap Dijkstra as the default and pays a counts-and-weights check only when the graph is weighted. The same pipeline is the one to rerun when a sampled real network is dropped in as an edge list.
 """
     path = out_dir / "PAPER.md"
     path.write_text(text, encoding="utf-8")
