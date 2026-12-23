@@ -181,6 +181,7 @@ def extract_cheap(graph: GraphInstance) -> dict[str, float]:
         "weight_min": float(min(weights)),
         "weight_max": float(max(weights)),
         "weight_bound": float(max(weights)),
+        "weight_integer": float(all(float(w).is_integer() for w in weights)),
     }
 
 
