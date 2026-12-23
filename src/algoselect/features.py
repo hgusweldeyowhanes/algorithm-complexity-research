@@ -34,6 +34,8 @@ WEIGHTS = (
     "weight_std",
     "weight_median",
     "weight_bound",
+    "weight_integer",
+    "unit_weight_fraction",
 )
 BASIC_COUNTS = ("vertices", "edges")
 FULL = STRUCTURAL + WEIGHTS
@@ -46,6 +48,8 @@ CHEAP = (
     "weight_min",
     "weight_max",
     "weight_bound",
+    "weight_integer",
+    "unit_weight_fraction",
 )
 
 
@@ -161,6 +165,8 @@ def extract(graph: GraphInstance) -> dict[str, float]:
         "weight_std": math.sqrt(w_var),
         "weight_median": float(statistics.median(weights)),
         "weight_bound": float(max(weights)),
+        "weight_integer": float(all(float(w).is_integer() for w in weights)),
+        "unit_weight_fraction": sum(1 for w in weights if w == 1) / len(weights),
     }
 
 
@@ -182,6 +188,7 @@ def extract_cheap(graph: GraphInstance) -> dict[str, float]:
         "weight_max": float(max(weights)),
         "weight_bound": float(max(weights)),
         "weight_integer": float(all(float(w).is_integer() for w in weights)),
+        "unit_weight_fraction": sum(1 for w in weights if w == 1) / len(weights),
     }
 
 
@@ -197,5 +204,22 @@ def timed_extract_cheap(graph: GraphInstance) -> tuple[dict[str, float], float]:
     return feats, (time.perf_counter() - t0) * 1000.0
 
 
+_LOG_WEIGHTS = {
+    "weight_min",
+    "weight_max",
+    "weight_mean",
+    "weight_std",
+    "weight_median",
+    "weight_bound",
+}
+
+
 def vector(feats: dict[str, float], names: tuple[str, ...]) -> list[float]:
-    return [float(feats[name]) for name in names]
+    """Model inputs. Raw feature dicts stay in original units for the hand rule."""
+    row = []
+    for name in names:
+        value = float(feats[name])
+        if name in _LOG_WEIGHTS:
+            value = math.log10(abs(value) + 1.0)
+        row.append(value)
+    return row

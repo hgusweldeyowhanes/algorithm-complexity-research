@@ -75,8 +75,9 @@ class LinearLog:
 
     name = "linear_regression"
 
-    def __init__(self, eps: float = 1e-3) -> None:
+    def __init__(self, eps: float = 1e-3, ridge: float = 0.0) -> None:
         self.eps = eps
+        self.ridge = ridge
         self.w = None
         self.scale = _Scaled()
 
@@ -86,6 +87,12 @@ class LinearLog:
         Z = self.scale.fit_transform(X)
         A = np.column_stack([np.ones(len(Z)), np.asarray(Z, dtype=float)])
         target = np.log10(np.asarray(y, dtype=float) + self.eps)
+        # Ridge keeps the fit stable when weight features span a wide range.
+        if self.ridge > 0:
+            reg = np.sqrt(self.ridge) * np.eye(A.shape[1])
+            reg[0, 0] = 0.0
+            A = np.vstack([A, reg])
+            target = np.concatenate([target, np.zeros(reg.shape[0])])
         self.w, *_ = np.linalg.lstsq(A, target, rcond=None)
         return self
 
@@ -247,6 +254,25 @@ class TreeClassifier:
 
     def predict(self, X) -> list[str]:
         return [_pred_cls(self.node, row) for row in X]
+
+
+def classification_report(y_true: list[str], y_pred: list[str]) -> dict[str, float]:
+    """Accuracy and macro F1 for the fastest-algorithm label."""
+    labels = sorted(set(y_true) | set(y_pred))
+    correct = sum(a == b for a, b in zip(y_true, y_pred))
+    f1s = []
+    for label in labels:
+        tp = sum(a == label and b == label for a, b in zip(y_true, y_pred))
+        fp = sum(a != label and b == label for a, b in zip(y_true, y_pred))
+        fn = sum(a == label and b != label for a, b in zip(y_true, y_pred))
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1s.append(0.0 if precision + recall == 0 else 2 * precision * recall / (precision + recall))
+    return {
+        "accuracy": correct / max(1, len(y_true)),
+        "macro_f1": sum(f1s) / max(1, len(f1s)),
+        "graphs": float(len(y_true)),
+    }
 
 
 def loglog_slope(sizes: list[float], times: list[float]) -> float:

@@ -113,6 +113,34 @@ def gated_predict_then_select(
     return chosen
 
 
+def cost_aware_select(
+    model,
+    graph: GraphInstance,
+    cheap_names: tuple[str, ...],
+    overhead_ms: float,
+) -> str:
+    """Keep heap Dijkstra unless the cheap model predicts a saving above the selection cost.
+
+    Unweighted graphs still take BFS, because that choice uses the graph flag and
+    pays no feature pass. Weighted graphs extract cheap features, ask the model
+    for the fixed baseline and the cheap-gate candidate, and switch only when the
+    predicted saving is larger than `overhead_ms`.
+    """
+    baseline = fixed_baseline(graph)
+    candidate, feats, _gate_ms = cheap_gated_select(graph)
+    if candidate == baseline or not feats:
+        return candidate
+    # The cheap gate already paid for features. Ask the model only when the gate
+    # wants to leave the fixed baseline.
+    if baseline not in feasible(graph) or candidate not in feasible(graph):
+        return baseline
+    rows = [design_row(feats, cheap_names, baseline), design_row(feats, cheap_names, candidate)]
+    pred_base, pred_cand = model.predict(rows)
+    if pred_base - pred_cand > overhead_ms:
+        return candidate
+    return baseline
+
+
 def memory_constrained(time_model, mem_model, graph, feats, names, reference: str = "dijkstra_heap") -> str:
     """Fastest predicted algorithm whose predicted memory does not exceed the reference algorithm."""
     candidates = feasible(graph)
