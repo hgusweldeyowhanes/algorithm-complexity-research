@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from algoselect.algorithms import ALGORITHMS
-from algoselect.benchmark import Observation, benchmark_graph, feasible
+from algoselect.benchmark import DEFAULT_TIMEOUT_MS, Observation, benchmark_graph, environment_record, feasible
 from algoselect.features import (
     BASIC_COUNTS,
     CHEAP,
@@ -34,6 +34,7 @@ from algoselect.learn import (
     classification_report,
     loglog_slope,
     score,
+    sign_test,
 )
 from algoselect.selection import (
     cheap_gated_select,
@@ -49,6 +50,7 @@ from algoselect.selection import (
 
 REPEATS = 5
 QUERY_BATCH = 8
+TIMEOUT_MS = DEFAULT_TIMEOUT_MS
 HELD_OUT_FAMILIES = ("geometric", "barabasi_albert", "watts_strogatz", "grid")
 
 
@@ -75,20 +77,29 @@ def _iqr(values: list[float]) -> float:
     return q3 - q1
 
 
-def build_cases(graphs: list[GraphInstance], repeats: int = REPEATS) -> list[Case]:
+def build_cases(
+    graphs: list[GraphInstance],
+    repeats: int = REPEATS,
+    timeout_ms: float = TIMEOUT_MS,
+) -> list[Case]:
     cases: list[Case] = []
     for graph in graphs:
         source = query_source(graph)
         feats, feature_ms = timed_extract(graph)
         cheap_feats, cheap_feature_ms = timed_extract_cheap(graph)
-        rows = benchmark_graph(graph, repeats=repeats, source=source)
+        rows = benchmark_graph(graph, repeats=repeats, source=source, timeout_ms=timeout_ms)
         grouped: dict[str, list[Observation]] = defaultdict(list)
         for row in rows:
             grouped[row.algorithm].append(row)
-        runtime = {name: statistics.median(r.runtime_ms for r in items) for name, items in grouped.items()}
-        memory = {name: statistics.median(r.peak_memory_kb for r in items) for name, items in grouped.items()}
-        correct = {name: all(r.correct for r in items) for name, items in grouped.items()}
-        runtime_iqr = {name: _iqr([r.runtime_ms for r in items]) for name, items in grouped.items()}
+        usable = {
+            name: items
+            for name, items in grouped.items()
+            if items and all(r.status == "ok" for r in items)
+        }
+        runtime = {name: statistics.median(r.runtime_ms for r in items) for name, items in usable.items()}
+        memory = {name: statistics.median(r.peak_memory_kb for r in items) for name, items in usable.items()}
+        correct = {name: all(r.correct for r in items) for name, items in usable.items()}
+        runtime_iqr = {name: _iqr([r.runtime_ms for r in items]) for name, items in usable.items()}
         cases.append(
             Case(
                 graph,
@@ -127,8 +138,17 @@ def _eval_models(models, test: list[Case], names, target: str) -> list[Score]:
     return [score(m.name, target, y, m.predict(X)) for m in models]
 
 
+def _legal_choice(case: Case, algo: str) -> str:
+    if algo in case.runtime:
+        return algo
+    baseline = fixed_baseline(case.graph)
+    if baseline in case.runtime:
+        return baseline
+    return next(iter(case.runtime))
+
+
 def _choice_time(case: Case, algo: str) -> float:
-    return case.runtime[algo]
+    return case.runtime[_legal_choice(case, algo)]
 
 
 def _summarize_selector(
@@ -153,7 +173,14 @@ def _summarize_selector(
         "selector": name,
         "graphs": float(len(pairs)),
         "median_runtime_ms": statistics.median(chosen) if chosen else 0.0,
+        "mean_runtime_ms": statistics.fmean(chosen) if chosen else 0.0,
         "median_baseline_ms": statistics.median(base_times) if base_times else 0.0,
+        "paired_wins": float(sum(got < base - 1e-9 for got, base in zip(chosen, base_times))),
+        "paired_losses": float(sum(got > base + 1e-9 for got, base in zip(chosen, base_times))),
+        "sign_p": sign_test(
+            sum(got < base - 1e-9 for got, base in zip(chosen, base_times)),
+            sum(got > base + 1e-9 for got, base in zip(chosen, base_times)),
+        ),
         "speedup": (statistics.median(base_times) / statistics.median(chosen)) if chosen and statistics.median(chosen) else 0.0,
         "median_regret": statistics.median(regrets) if regrets else 0.0,
         "mean_regret": (sum(regrets) / len(regrets)) if regrets else 0.0,
@@ -203,38 +230,38 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
         "oracle": [],
     }
     for case in test:
-        buckets["fixed_dijkstra_heap"].append((case, fixed_baseline(case.graph), 0.0, 0.0))
+        buckets["fixed_dijkstra_heap"].append((case, _legal_choice(case, fixed_baseline(case.graph)), 0.0, 0.0))
         buckets["rule_based"].append(
-            (case, rule_based(case.graph, case.cheap_feats), 0.0, case.cheap_feature_ms)
+            (case, _legal_choice(case, rule_based(case.graph, case.cheap_feats)), 0.0, case.cheap_feature_ms)
         )
         t0 = time.perf_counter()
         chosen = predict_then_select(linear_time, case.graph, case.feats, feature_names)
         infer = (time.perf_counter() - t0) * 1000.0
-        buckets["predict_then_select"].append((case, chosen, infer, case.feature_ms))
+        buckets["predict_then_select"].append((case, _legal_choice(case, chosen), infer, case.feature_ms))
         t0 = time.perf_counter()
         cheap_choice, _cheap_feats, cheap_ms = cheap_gated_select(case.graph)
         infer = (time.perf_counter() - t0) * 1000.0
-        buckets["cheap_gated"].append((case, cheap_choice, 0.0, infer))
+        buckets["cheap_gated"].append((case, _legal_choice(case, cheap_choice), 0.0, infer))
         t0 = time.perf_counter()
         aware = cost_aware_select(cheap_time, case.graph, CHEAP, train_overhead)
         infer = (time.perf_counter() - t0) * 1000.0
-        buckets["cost_aware"].append((case, aware, 0.0, infer))
+        buckets["cost_aware"].append((case, _legal_choice(case, aware), 0.0, infer))
         t0 = time.perf_counter()
         gated = gated_predict_then_select(
             linear_time, case.graph, case.feats, feature_names, case.feature_ms
         )
         infer = (time.perf_counter() - t0) * 1000.0
-        buckets["gated_predict_then_select"].append((case, gated, 0.0, infer))
+        buckets["gated_predict_then_select"].append((case, _legal_choice(case, gated), 0.0, infer))
         t0 = time.perf_counter()
         label = clf.predict([vector(case.feats, feature_names)])[0]
         infer = (time.perf_counter() - t0) * 1000.0
         if label not in feasible(case.graph):
             label = rule_based(case.graph, case.feats)
-        buckets["decision_tree"].append((case, label, infer, case.feature_ms))
+        buckets["decision_tree"].append((case, _legal_choice(case, label), infer, case.feature_ms))
         t0 = time.perf_counter()
         constrained = memory_constrained(linear_time, linear_mem, case.graph, case.feats, feature_names)
         infer = (time.perf_counter() - t0) * 1000.0
-        buckets["memory_constrained"].append((case, constrained, infer, case.feature_ms))
+        buckets["memory_constrained"].append((case, _legal_choice(case, constrained), infer, case.feature_ms))
         buckets["oracle"].append((case, oracle(case.runtime), 0.0, 0.0))
     no_overhead = {"fixed_dijkstra_heap", "oracle"}
     summary = [
@@ -248,6 +275,9 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
         if row["selector"] == "decision_tree":
             row["accuracy"] = report["accuracy"]
             row["macro_f1"] = report["macro_f1"]
+            row["macro_precision"] = report["macro_precision"]
+            row["macro_recall"] = report["macro_recall"]
+            row["confusion"] = report["confusion"]
     return summary
 
 
@@ -305,7 +335,8 @@ def growth_table(cases: list[Case]) -> list[dict]:
         # one point per size: median across seeds
         by_n: dict[int, list[float]] = defaultdict(list)
         for case in items:
-            by_n[case.graph.n].append(case.runtime[algo])
+            if algo in case.runtime:
+                by_n[case.graph.n].append(case.runtime[algo])
         sizes = sorted(by_n)
         times = [statistics.median(by_n[n]) for n in sizes]
         rows.append({
@@ -323,7 +354,10 @@ def ablation(train: list[Case], test: list[Case]) -> list[dict]:
         "counts_only": BASIC_COUNTS,
         "structural": STRUCTURAL,
         "structural_and_weights": STRUCTURAL + WEIGHTS,
+        "full": FULL,
     }
+    cheap_ms = statistics.median(c.cheap_feature_ms for c in test) if test else 0.0
+    full_ms = statistics.median(c.feature_ms for c in test) if test else 0.0
     rows = []
     for name, names in sets.items():
         model = LinearLog().fit(*_xy(train, names, "runtime"))
@@ -338,13 +372,43 @@ def ablation(train: list[Case], test: list[Case]) -> list[dict]:
             "r2": sc.r2,
             "regret": pts["median_regret"],
             "feature_count": len(names) + 3 * len(ALGORITHMS),
+            "feature_ms": cheap_ms if name == "counts_only" else full_ms,
+        })
+    return rows
+
+
+def family_errors(train: list[Case], test: list[Case]) -> list[dict]:
+    model = LinearLog().fit(*_xy(train, FULL, "runtime"))
+    grouped: dict[str, list[Case]] = defaultdict(list)
+    for case in test:
+        grouped[case.graph.family].append(case)
+    rows = []
+    for family, items in sorted(grouped.items()):
+        X, y = _xy(items, FULL, "runtime")
+        sc = score(family, "runtime", y, model.predict(X))
+        rows.append({"family": family, "graphs": float(len(items)), "mae_ms": sc.mae, "r2": sc.r2})
+    return rows
+
+
+def bfs_unweighted_table(cases: list[Case]) -> list[dict]:
+    rows = []
+    for case in cases:
+        if not case.graph.unweighted:
+            continue
+        if "bfs" not in case.runtime or "dijkstra_heap" not in case.runtime:
+            continue
+        rows.append({
+            "graph_id": case.graph.graph_id,
+            "vertices": float(case.graph.n),
+            "bfs_ms": case.runtime["bfs"],
+            "heap_ms": case.runtime["dijkstra_heap"],
         })
     return rows
 
 
 def permutation_importance(train: list[Case], test: list[Case]) -> list[tuple[str, float]]:
     names = FULL
-    model = LinearLog().fit(*_xy(train, names, "runtime"))
+    model = ForestLog(seed=1).fit(*_xy(train, names, "runtime"))
     X, y = _xy(test, names, "runtime")
     base = score("base", "runtime", y, model.predict(X)).mae
     rng = random.Random(0)
@@ -398,20 +462,24 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
                 writer.writerow({k: getattr(row, k) for k in fields})
 
     def score_table(scores: list[Score]) -> str:
-        lines = ["| Model | Target | MAE | RMSE | R² |", "|-------|--------|-----|------|----|"]
+        lines = ["| Model | Target | MAE | Rel. MAE | RMSE | R² |", "|-------|--------|-----|----------|------|----|"]
         for s in scores:
-            lines.append(f"| {s.name} | {s.target} | {s.mae:.3f} | {s.rmse:.3f} | {s.r2:.3f} |")
+            lines.append(
+                f"| {s.name} | {s.target} | {s.mae:.3f} | {s.rel_mae:.3f} | {s.rmse:.3f} | {s.r2:.3f} |"
+            )
         return "\n".join(lines)
 
     def sel_table(rows: list[dict]) -> str:
         lines = [
-            "| Selector | Graphs | Median ms | IQR ms | Speedup vs heap | Regret vs oracle | End-to-end ms | Batch e2e ms |",
-            "|----------|--------|-----------|--------|-----------------|------------------|---------------|--------------|",
+            "| Selector | Graphs | Median ms | Mean ms | IQR ms | Wins | Losses | Sign p | Speedup vs heap | Regret vs oracle | End-to-end ms | Batch e2e ms |",
+            "|----------|--------|-----------|---------|--------|------|--------|--------|-----------------|------------------|---------------|--------------|",
         ]
         for row in rows:
             lines.append(
                 f"| {row['selector']} | {int(row['graphs'])} | {row['median_runtime_ms']:.3f} | "
-                f"{row['runtime_iqr_ms']:.3f} | {row['speedup']:.2f} | {row['median_regret']:.2f} | "
+                f"{row.get('mean_runtime_ms', 0.0):.3f} | {row['runtime_iqr_ms']:.3f} | "
+                f"{int(row.get('paired_wins', 0))} | {int(row.get('paired_losses', 0))} | "
+                f"{row.get('sign_p', 1.0):.3f} | {row['speedup']:.2f} | {row['median_regret']:.2f} | "
                 f"{row['median_e2e_ms']:.3f} | {row['median_e2e_batch_ms']:.3f} |"
             )
         return "\n".join(lines)
@@ -425,9 +493,38 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
     imp_lines = ["| Feature | MAE increase when shuffled |", "|---------|----------------------------|"]
     for name, delta in study["importance"]:
         imp_lines.append(f"| {name} | {delta:.4f} |")
-    abl_lines = ["| Feature set | Runtime MAE (ms) | R² | Selection regret |", "|-------------|------------------|----|------------------|"]
+    abl_lines = [
+        "| Feature set | Runtime MAE (ms) | R² | Selection regret | Feature ms |",
+        "|-------------|------------------|----|------------------|------------|",
+    ]
     for row in study["ablation"]:
-        abl_lines.append(f"| {row['features']} | {row['mae_ms']:.3f} | {row['r2']:.3f} | {row['regret']:.2f} |")
+        abl_lines.append(
+            f"| {row['features']} | {row['mae_ms']:.3f} | {row['r2']:.3f} | {row['regret']:.2f} | "
+            f"{row.get('feature_ms', 0.0):.3f} |"
+        )
+    err_lines = ["| Family | Graphs | Runtime MAE (ms) | R² |", "|--------|--------|------------------|----|"]
+    for row in study.get("family_errors", []):
+        err_lines.append(f"| {row['family']} | {int(row['graphs'])} | {row['mae_ms']:.3f} | {row['r2']:.3f} |")
+    bfs_rows = study.get("bfs_unweighted", [])
+    bfs_note = "No unweighted graphs were timed."
+    if bfs_rows:
+        bfs_med = statistics.median(r["bfs_ms"] for r in bfs_rows)
+        heap_med = statistics.median(r["heap_ms"] for r in bfs_rows)
+        bfs_note = (
+            f"{len(bfs_rows)} unweighted graphs. Median BFS {bfs_med:.3f} ms, "
+            f"median heap Dijkstra {heap_med:.3f} ms."
+        )
+    tree = next(r for r in study["instance_selection"] if r["selector"] == "decision_tree")
+    conf = tree.get("confusion") or {}
+    conf_lines = ["| True \\ Pred | " + " | ".join(sorted({k for row in conf.values() for k in row})) + " |"]
+    if conf:
+        labels = sorted({k for row in conf.values() for k in row} | set(conf))
+        conf_lines = ["| True \\ Pred | " + " | ".join(labels) + " |", "|" + "|".join(["---"] * (len(labels) + 1)) + "|"]
+        for truth in labels:
+            conf_lines.append(
+                "| " + truth + " | " + " | ".join(str(conf.get(truth, {}).get(pred, 0)) for pred in labels) + " |"
+            )
+    env = study.get("environment", {})
 
     inst = study["instance_scores"]
     best_runtime = min((s for s in inst if s.target == "runtime"), key=lambda s: s.mae)
@@ -444,7 +541,7 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
     aware = next(r for r in inst_sel if r["selector"] == "cost_aware")
     tree = next(r for r in inst_sel if r["selector"] == "decision_tree")
     oracle_row = next(r for r in inst_sel if r["selector"] == "oracle")
-    h3 = learned["median_runtime_ms"] < fixed["median_runtime_ms"]
+    h3 = learned["mean_runtime_ms"] < fixed["mean_runtime_ms"] and learned["sign_p"] < 0.05
     h6 = aware["median_e2e_ms"] < fixed["median_e2e_ms"]
     hold_lines = [
         "| Held-out family | Graphs | Fixed e2e ms | Cost-aware e2e ms | Learned regret | Cost-aware regret |",
@@ -464,22 +561,29 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
 
 Measured study for the handbook *Machine Learning-Based Algorithmic Complexity Prediction and Algorithm Selection*. This is one local run, not a published result.
 
-- Python {sys.version.split()[0]} on {platform.system()} {platform.release()}
-- CPU count: {os.cpu_count()}
+- Python {env.get('python', sys.version.split()[0])} on {env.get('os', platform.system())}
+- CPU: {env.get('cpu', 'unknown')} ({env.get('cpu_count', os.cpu_count())} logical)
+- RAM: {env.get('ram_gb', 'unknown')} GB
+- NumPy: {env.get('numpy', 'unknown')}
+- Timeout: {TIMEOUT_MS:.0f} ms per algorithm run
 - Graphs: Erdős–Rényi, Barabási–Albert, Watts–Strogatz, random geometric, grid, dense ER, low and high weight-bound sparse graphs, disconnected graphs, unweighted ER, and held-out edge lists in `data/raw/`
 - Feasible set: BFS only when every weight is 1; heap Dijkstra, array Dijkstra, and Dial on nonnegative integer weights; Bellman–Ford on every graph in this set
 - Splits are by graph instance. Train/test under {SIZE_SPLIT} vertices; size shift uses graphs with at least {SIZE_SPLIT} vertices. Each graph is queried from a seed-derived source, not always vertex 0. Algorithm order is shuffled. Repeated timings of the same graph stay together.
-- Timing uses {REPEATS} repetitions. Batch end-to-end time charges feature extraction once and then solves {QUERY_BATCH} queries.
+- Timing uses {study.get('repeats', REPEATS)} repetitions. Batch end-to-end time charges feature extraction once and then solves {QUERY_BATCH} queries.
 
 ## Abstract
 
-The question is whether graph features can predict the runtime and memory of feasible shortest-path algorithms well enough to choose one that beats a fixed Dijkstra implementation, after feature-extraction cost. On this machine, the best runtime model {"beat" if h1 else "did not beat"} a median baseline on unseen instances from familiar families ({best_runtime.name}, R² {best_runtime.r2:.2f}). Predict-then-select {"reduced" if h3 else "did not reduce"} median runtime versus always using binary-heap Dijkstra. The cost-aware selector {"beat" if h6 else "did not beat"} fixed heap on end-to-end time. The oracle {"beat" if gap else "did not beat"} fixed heap on the instance split, measured by mean fixed-baseline regret, so a selection gap {"exists" if gap else "is still absent"}. Held-out geometric graphs were {"harder" if h4 else "not harder"} than new instances of familiar families, measured by selection regret.
+The question is whether graph features can predict the runtime and memory of feasible shortest-path algorithms well enough to choose one that beats a fixed Dijkstra implementation, after feature-extraction cost. On this machine, the best runtime model {"beat" if h1 else "did not beat"} a median baseline on unseen instances from familiar families ({best_runtime.name}, R² {best_runtime.r2:.2f}). Predict-then-select {"reduced" if h3 else "did not reduce"} mean runtime versus always using binary-heap Dijkstra. The cost-aware selector {"beat" if h6 else "did not beat"} fixed heap on end-to-end time. The oracle {"beat" if gap else "did not beat"} fixed heap on the instance split, measured by mean fixed-baseline regret, so a selection gap {"exists" if gap else "is still absent"}. Held-out geometric graphs were {"harder" if h4 else "not harder"} than new instances of familiar families, measured by selection regret.
 
 ## 1. Algorithms and complexity evidence
 
 Log-log slopes are fit to median runtime against vertex count on Erdős–Rényi graphs with average degree near 4. A slope near 1 is consistent with roughly linear growth in V over this range when E grows with V. A slope near 2 is consistent with quadratic growth. Two or three sizes do not prove a Big-O bound.
 
 {chr(10).join(growth_lines)}
+
+### Unweighted BFS check
+
+{bfs_note}
 
 ## 2. Prediction accuracy
 
@@ -493,9 +597,11 @@ Size shift: models trained on graphs with fewer than {SIZE_SPLIT} vertices, test
 
 **RQ1 / H1.** Useful accuracy means beating the median baseline with R² above 0.3 on the instance split. This run: {"supported" if h1 else "not supported"} (`{best_runtime.name}` MAE {best_runtime.mae:.3f} ms vs median baseline {mean_runtime.mae:.3f} ms).
 
-**RQ2.** Memory scores are the rows whose target is `memory` in the same tables. Tracemalloc peak is Python-level allocation, not process RSS.
+**RQ2.** Memory scores are the rows whose target is `memory` in the same tables. Those models use tracemalloc peak. Process RSS is stored beside it in `observations.csv`.
 
-**RQ3.** Shuffling a feature on the instance-split test and re-scoring the linear runtime model. Larger MAE increase means the model was using that column.
+Runtime relative MAE uses only points whose measured runtime is at least 0.02 ms.
+
+**RQ3.** Shuffling a feature on the instance-split test and re-scoring the random-forest runtime model. Larger MAE increase means the model was using that column.
 
 {chr(10).join(imp_lines)}
 
@@ -525,7 +631,15 @@ Each row trains on the other familiar families with fewer than {SIZE_SPLIT} vert
 
 {chr(10).join(hold_lines)}
 
-**RQ4 / H3.** Predict-then-select versus always using heap Dijkstra on the instance split: {"supported" if h3 else "not supported"} (selected median {learned['median_runtime_ms']:.3f} ms, fixed {fixed['median_runtime_ms']:.3f} ms, regret {learned['median_regret']:.2f}). Decision-tree label accuracy {tree.get('accuracy', 0.0):.2f}, macro F1 {tree.get('macro_f1', 0.0):.2f}. Gated predict-then-select end-to-end {gated['median_e2e_ms']:.3f} ms versus fixed {fixed['median_e2e_ms']:.3f} ms. Cheap gate end-to-end {cheap['median_e2e_ms']:.3f} ms, regret {cheap['median_regret']:.2f}.
+**RQ4 / H3.** Predict-then-select versus always using heap Dijkstra on the instance split: {"supported" if h3 else "not supported"} (selected mean {learned['mean_runtime_ms']:.3f} ms, fixed mean {fixed['mean_runtime_ms']:.3f} ms, paired wins {int(learned['paired_wins'])}, losses {int(learned['paired_losses'])}, sign-test p {learned['sign_p']:.3f}, regret {learned['median_regret']:.2f}). Decision-tree label accuracy {tree.get('accuracy', 0.0):.2f}, macro precision {tree.get('macro_precision', 0.0):.2f}, macro recall {tree.get('macro_recall', 0.0):.2f}, macro F1 {tree.get('macro_f1', 0.0):.2f}.
+
+{chr(10).join(conf_lines)}
+
+Gated predict-then-select end-to-end {gated['median_e2e_ms']:.3f} ms versus fixed {fixed['median_e2e_ms']:.3f} ms. Cheap gate end-to-end {cheap['median_e2e_ms']:.3f} ms, regret {cheap['median_regret']:.2f}.
+
+### Runtime error by family
+
+{chr(10).join(err_lines)}
 
 **RQ5 / H4.** Familiar-instance regret {learned['median_regret']:.2f} versus geometric-family regret {fam_learned['median_regret']:.2f}. {"Supported: the new family is harder." if h4 else "Not supported on this run: the held-out family was not harder by regret."} The family-holdout table repeats the test for Barabási–Albert, Watts–Strogatz, grid, and geometric graphs.
 
@@ -541,9 +655,12 @@ The rule is: BFS on unweighted graphs; Dial when the weight bound is at most 2, 
 
 ## 5. Threats to validity
 
-- Graph sizes stay in the low hundreds of vertices so Bellman–Ford and array Dijkstra finish on one PC. Slopes can change at DIMACS scale.
-- {REPEATS} repetitions, not 30. The IQR column shows how wide the timing noise is.
-- Held-out edge lists in `data/raw/` are small stand-ins, not Network Repository or the DIMACS challenge.
+- Graph sizes stay local-PC scale, including a sparse 800-vertex band. Slopes can change at DIMACS scale.
+- Linear size-shift error can grow on that larger band. Read the size-shift table beside the instance-split scores.
+- {study.get('repeats', REPEATS)} repetitions in this run. Pass `--repeats 20` for the handbook range. The IQR column shows timing noise.
+- A run slower than {TIMEOUT_MS:.0f} ms is marked timeout and left out of selection.
+- Memory is reported as tracemalloc peak and process RSS.
+- Held-out edge lists in `data/raw/` include provenance in `PROVENANCE.md`. Network Repository and DIMACS archives are not bundled.
 - Negative undirected weights are omitted: an undirected negative edge is a negative cycle of length 2.
 - BFS is a different problem (hop count). It enters the feasible set only for unit weights, where hop count and weighted distance coincide.
 - Full feature extraction uses one BFS for depth and a sampled clustering pass. The cheap gate skips those passes. Neither path computes all-pairs weighted distances.
@@ -558,14 +675,18 @@ The portfolio mixes sparse, dense, low and high weight-bound, disconnected, and 
     return path
 
 
-def execute(out_dir: Path, seed: int = 1, repeats: int = REPEATS) -> Path:
+def execute(out_dir: Path, seed: int = 1, repeats: int = REPEATS, timeout_ms: float = TIMEOUT_MS) -> Path:
     graphs = portfolio(seed=seed) + portfolio(seed=seed + 1)
     raw_dir = Path(__file__).resolve().parents[2] / "data" / "raw"
     if raw_dir.exists():
         for path in sorted(raw_dir.glob("*.txt")):
             graphs.append(load_edge_list(str(path), graph_id=path.stem))
-    cases = build_cases(graphs, repeats=repeats)
-    bad = [c.graph.graph_id for c in cases if not all(c.correct.values())]
+    cases = build_cases(graphs, repeats=repeats, timeout_ms=timeout_ms)
+    bad = [
+        c.graph.graph_id
+        for c in cases
+        if (not c.runtime) or (not all(c.correct.values()))
+    ]
     if bad:
         raise RuntimeError(f"correctness failed: {bad}")
     train, instance_test, size_test, family_test, transfer = split_cases(cases, seed=seed)
@@ -583,5 +704,9 @@ def execute(out_dir: Path, seed: int = 1, repeats: int = REPEATS) -> Path:
         "family_holdout": family_holdout(cases),
         "ablation": ablation(train, instance_test),
         "importance": permutation_importance(train, instance_test),
+        "family_errors": family_errors(train, instance_test),
+        "bfs_unweighted": bfs_unweighted_table(cases),
+        "environment": environment_record(),
+        "repeats": repeats,
     }
     return write_outputs(study, out_dir)
