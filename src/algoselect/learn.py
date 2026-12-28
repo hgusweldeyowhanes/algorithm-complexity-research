@@ -31,10 +31,18 @@ class Score:
     mae: float
     rmse: float
     r2: float
+    rel_mae: float = 0.0
+
+
+def _rel_mae(y, pred, floor: float = 0.02) -> float:
+    pairs = [(a, b) for a, b in zip(y, pred) if a >= floor]
+    if not pairs:
+        return 0.0
+    return sum(abs(a - b) / a for a, b in pairs) / len(pairs)
 
 
 def score(name: str, target: str, y, pred) -> Score:
-    return Score(name, target, _mae(y, pred), _rmse(y, pred), _r2(y, pred))
+    return Score(name, target, _mae(y, pred), _rmse(y, pred), _r2(y, pred), _rel_mae(y, pred))
 
 
 class _Scaled:
@@ -75,8 +83,9 @@ class LinearLog:
 
     name = "linear_regression"
 
-    def __init__(self, eps: float = 1e-3) -> None:
+    def __init__(self, eps: float = 1e-3, ridge: float = 0.05) -> None:
         self.eps = eps
+        self.ridge = ridge
         self.w = None
         self.scale = _Scaled()
 
@@ -86,6 +95,12 @@ class LinearLog:
         Z = self.scale.fit_transform(X)
         A = np.column_stack([np.ones(len(Z)), np.asarray(Z, dtype=float)])
         target = np.log10(np.asarray(y, dtype=float) + self.eps)
+        # Ridge keeps the fit stable when weight features span a wide range.
+        if self.ridge > 0:
+            reg = np.sqrt(self.ridge) * np.eye(A.shape[1])
+            reg[0, 0] = 0.0
+            A = np.vstack([A, reg])
+            target = np.concatenate([target, np.zeros(reg.shape[0])])
         self.w, *_ = np.linalg.lstsq(A, target, rcond=None)
         return self
 
@@ -247,6 +262,60 @@ class TreeClassifier:
 
     def predict(self, X) -> list[str]:
         return [_pred_cls(self.node, row) for row in X]
+
+
+def classification_report(y_true: list[str], y_pred: list[str]) -> dict[str, float]:
+    """Accuracy and macro F1 for the fastest-algorithm label."""
+    labels = sorted(set(y_true) | set(y_pred))
+    correct = sum(a == b for a, b in zip(y_true, y_pred))
+    f1s = []
+    for label in labels:
+        tp = sum(a == label and b == label for a, b in zip(y_true, y_pred))
+        fp = sum(a != label and b == label for a, b in zip(y_true, y_pred))
+        fn = sum(a == label and b != label for a, b in zip(y_true, y_pred))
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1s.append(0.0 if precision + recall == 0 else 2 * precision * recall / (precision + recall))
+    precisions = []
+    recalls = []
+    confusion: dict[str, dict[str, int]] = {a: {b: 0 for b in labels} for a in labels}
+    for truth, pred in zip(y_true, y_pred):
+        confusion[truth][pred] += 1
+    for label in labels:
+        tp = sum(a == label and b == label for a, b in zip(y_true, y_pred))
+        fp = sum(a != label and b == label for a, b in zip(y_true, y_pred))
+        fn = sum(a == label and b != label for a, b in zip(y_true, y_pred))
+        precisions.append(tp / (tp + fp) if tp + fp else 0.0)
+        recalls.append(tp / (tp + fn) if tp + fn else 0.0)
+    return {
+        "accuracy": correct / max(1, len(y_true)),
+        "macro_f1": sum(f1s) / max(1, len(f1s)),
+        "macro_precision": sum(precisions) / max(1, len(precisions)),
+        "macro_recall": sum(recalls) / max(1, len(recalls)),
+        "graphs": float(len(y_true)),
+        "confusion": confusion,
+    }
+
+
+def sign_test(wins: int, losses: int) -> float:
+    """Two-sided sign-test p-value. Ties are dropped before the call."""
+    n = wins + losses
+    if n == 0:
+        return 1.0
+    k = min(wins, losses)
+    # Sum Binomial(n, 0.5) tails.
+    total = 0.0
+    for i in range(0, k + 1):
+        total += _binom_pmf(n, i)
+    return min(1.0, 2.0 * total)
+
+
+def _binom_pmf(n: int, k: int) -> float:
+    # n is small in this study, so the exact product is stable.
+    coeff = 1.0
+    for i in range(1, k + 1):
+        coeff *= (n - k + i) / i
+    return coeff / (2 ** n)
 
 
 def loglog_slope(sizes: list[float], times: list[float]) -> float:

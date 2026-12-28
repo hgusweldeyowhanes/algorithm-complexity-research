@@ -18,6 +18,7 @@ STRUCTURAL = (
     "min_degree",
     "max_degree",
     "degree_variance",
+    "degree_std",
     "isolated_nodes",
     "components",
     "largest_component",
@@ -33,7 +34,13 @@ WEIGHTS = (
     "weight_mean",
     "weight_std",
     "weight_median",
+    "weight_p25",
+    "weight_p75",
     "weight_bound",
+    "weight_integer",
+    "unit_weight_fraction",
+    "zero_weight_fraction",
+    "repeated_weight_fraction",
 )
 BASIC_COUNTS = ("vertices", "edges")
 FULL = STRUCTURAL + WEIGHTS
@@ -46,6 +53,10 @@ CHEAP = (
     "weight_min",
     "weight_max",
     "weight_bound",
+    "weight_integer",
+    "unit_weight_fraction",
+    "zero_weight_fraction",
+    "repeated_weight_fraction",
 )
 
 
@@ -137,6 +148,12 @@ def extract(graph: GraphInstance) -> dict[str, float]:
         return float(ordered[idx])
     w_mean = sum(weights) / len(weights)
     w_var = sum((w - w_mean) ** 2 for w in weights) / len(weights)
+    ordered_w = sorted(weights)
+    def wq(p: float) -> float:
+        idx = min(len(ordered_w) - 1, int(p * (len(ordered_w) - 1)))
+        return float(ordered_w[idx])
+    unique_w = len(set(weights))
+    repeated = 1.0 - (unique_w / len(weights))
     grid_score = 1.0 if max(degrees or [0]) <= 4 and math.sqrt(var) < 1.0 else 0.0
     return {
         "vertices": float(n),
@@ -146,6 +163,7 @@ def extract(graph: GraphInstance) -> dict[str, float]:
         "min_degree": float(min(degrees) if degrees else 0),
         "max_degree": float(max(degrees) if degrees else 0),
         "degree_variance": var,
+        "degree_std": math.sqrt(var),
         "isolated_nodes": float(isolated),
         "components": float(components),
         "largest_component": float(largest),
@@ -160,7 +178,13 @@ def extract(graph: GraphInstance) -> dict[str, float]:
         "weight_mean": w_mean,
         "weight_std": math.sqrt(w_var),
         "weight_median": float(statistics.median(weights)),
+        "weight_p25": wq(0.25),
+        "weight_p75": wq(0.75),
         "weight_bound": float(max(weights)),
+        "weight_integer": float(all(float(w).is_integer() for w in weights)),
+        "unit_weight_fraction": sum(1 for w in weights if w == 1) / len(weights),
+        "zero_weight_fraction": sum(1 for w in weights if w == 0) / len(weights),
+        "repeated_weight_fraction": repeated,
     }
 
 
@@ -173,6 +197,7 @@ def extract_cheap(graph: GraphInstance) -> dict[str, float]:
     max_possible = n * (n - 1) / 2
     density = undirected / max_possible if max_possible else 0.0
     avg = sum(degrees) / n if n else 0.0
+    unique_w = len(set(weights))
     return {
         "vertices": float(n),
         "edges": float(undirected),
@@ -182,6 +207,9 @@ def extract_cheap(graph: GraphInstance) -> dict[str, float]:
         "weight_max": float(max(weights)),
         "weight_bound": float(max(weights)),
         "weight_integer": float(all(float(w).is_integer() for w in weights)),
+        "unit_weight_fraction": sum(1 for w in weights if w == 1) / len(weights),
+        "zero_weight_fraction": sum(1 for w in weights if w == 0) / len(weights),
+        "repeated_weight_fraction": 1.0 - (unique_w / len(weights)),
     }
 
 
@@ -197,5 +225,24 @@ def timed_extract_cheap(graph: GraphInstance) -> tuple[dict[str, float], float]:
     return feats, (time.perf_counter() - t0) * 1000.0
 
 
+_LOG_WEIGHTS = {
+    "weight_min",
+    "weight_max",
+    "weight_mean",
+    "weight_std",
+    "weight_median",
+    "weight_p25",
+    "weight_p75",
+    "weight_bound",
+}
+
+
 def vector(feats: dict[str, float], names: tuple[str, ...]) -> list[float]:
-    return [float(feats[name]) for name in names]
+    """Model inputs. Raw feature dicts stay in original units for the hand rule."""
+    row = []
+    for name in names:
+        value = float(feats[name])
+        if name in _LOG_WEIGHTS:
+            value = math.log10(abs(value) + 1.0)
+        row.append(value)
+    return row
