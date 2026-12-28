@@ -181,6 +181,7 @@ def load_edge_list(path: str, *, graph_id: str = "edge-list") -> GraphInstance:
         unweighted=all(w == 1 for w in edges.values()),
     )
     graph.notes = path
+    graph.meta["source"] = path
     return graph
 
 
@@ -211,13 +212,18 @@ def portfolio(*, seed: int = 1) -> list[GraphInstance]:
     """Local-PC portfolio sized so algorithms diverge: sparse, dense, low-C, unweighted."""
     graphs: list[GraphInstance] = []
     # Sparse / mid weight — heap often wins.
-    for n in (80, 200, 400):
+    for n in (80, 200, 400, 640):
         for degree in (4, 8):
             graphs.append(erdos_renyi(n, degree, seed=seed, weight_hi=50))
             graphs.append(barabasi_albert(n, degree, seed=seed, weight_hi=50))
             graphs.append(watts_strogatz(n, degree, seed=seed, weight_hi=50))
             graphs.append(random_geometric(n, degree, seed=seed, weight_hi=50))
         graphs.append(grid_graph(81 if n == 80 else n, seed=seed, weight_hi=50))
+    # Larger sparse band so size-shift and timeouts can be observed locally.
+    for n in (800,):
+        graphs.append(erdos_renyi(n, 4, seed=seed + 21, weight_hi=40))
+        graphs.append(barabasi_albert(n, 4, seed=seed + 21, weight_hi=40))
+        graphs.append(grid_graph(n, seed=seed + 21, weight_hi=40))
     # Dial-friendly: tiny integer bound, sparse, larger n (circular buckets O(E+VC)).
     for n in (120, 250, 500):
         graphs.append(erdos_renyi(n, 3, seed=seed + 7, weight_hi=1))
