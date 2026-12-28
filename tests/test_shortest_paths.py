@@ -10,10 +10,10 @@ from algoselect.algorithms import (
     dijkstra_array,
     dijkstra_heap,
 )
-from algoselect.benchmark import feasible, results_match, run_algorithm
+from algoselect.benchmark import benchmark_graph, feasible, results_match, rss_kb, run_algorithm
 from algoselect.features import CHEAP, FULL, extract, extract_cheap, vector
 from algoselect.graphs import GraphInstance, erdos_renyi, grid_graph, portfolio, query_source
-from algoselect.learn import classification_report
+from algoselect.learn import classification_report, sign_test
 from algoselect.selection import cheap_gated_select, cost_aware_select, design_row, rule_based
 from algoselect.study import SIZE_SPLIT
 
@@ -62,6 +62,10 @@ def test_generated_graph_is_correct_and_features_are_structural():
     assert set(FULL) <= set(feats)
     assert "runtime_ms" not in feats
     assert feats["vertices"] == 25
+    assert "degree_std" in feats
+    assert "weight_p25" in feats
+    assert "repeated_weight_fraction" in feats
+    assert rss_kb() >= 0.0
     cheap = extract_cheap(graph)
     assert set(CHEAP) <= set(cheap)
     assert "clustering" not in cheap
@@ -177,3 +181,15 @@ def test_classification_report_scores_a_perfect_labeling():
     report = classification_report(["bfs", "dial", "bfs"], ["bfs", "dial", "bfs"])
     assert report["accuracy"] == 1.0
     assert report["macro_f1"] == 1.0
+    assert report["macro_precision"] == 1.0
+    assert report["macro_recall"] == 1.0
+    assert report["confusion"]["bfs"]["bfs"] == 2
+
+
+def test_timeout_marks_slow_runs_and_sign_test_is_symmetric():
+    graph = erdos_renyi(16, 3, seed=6)
+    rows = benchmark_graph(graph, repeats=1, timeout_ms=0.0)
+    assert rows
+    assert all(row.status == "timeout" for row in rows)
+    assert sign_test(8, 1) == sign_test(1, 8)
+    assert sign_test(0, 0) == 1.0
