@@ -316,6 +316,7 @@ def growth_table(cases: list[Case]) -> list[dict]:
             c.graph.family == "erdos_renyi"
             and not c.graph.unweighted
             and not c.graph.graph_id.endswith("-iso")
+            and not c.graph.graph_id.endswith("-01")
             and abs(c.feats["average_degree"] - 4) < 1.5
         )
     ]
@@ -330,6 +331,7 @@ def growth_table(cases: list[Case]) -> list[dict]:
         "dijkstra_array": 2.0,
         "bellman_ford": 2.0,
         "dial": 1.0,
+        "zero_one_bfs": 1.0,
     }
     for algo, items in by_algo.items():
         # one point per size: median across seeds
@@ -387,6 +389,22 @@ def family_errors(train: list[Case], test: list[Case]) -> list[dict]:
         X, y = _xy(items, FULL, "runtime")
         sc = score(family, "runtime", y, model.predict(X))
         rows.append({"family": family, "graphs": float(len(items)), "mae_ms": sc.mae, "r2": sc.r2})
+    return rows
+
+
+def zero_one_table(cases: list[Case]) -> list[dict]:
+    rows = []
+    for case in cases:
+        if "zero_one_bfs" not in case.runtime or "dijkstra_heap" not in case.runtime:
+            continue
+        if case.graph.unweighted:
+            continue
+        rows.append({
+            "graph_id": case.graph.graph_id,
+            "vertices": float(case.graph.n),
+            "zero_one_ms": case.runtime["zero_one_bfs"],
+            "heap_ms": case.runtime["dijkstra_heap"],
+        })
     return rows
 
 
@@ -514,6 +532,15 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
             f"{len(bfs_rows)} unweighted graphs. Median BFS {bfs_med:.3f} ms, "
             f"median heap Dijkstra {heap_med:.3f} ms."
         )
+    zero_rows = study.get("zero_one", [])
+    zero_note = "No 0-1 weighted graphs were timed."
+    if zero_rows:
+        zo_med = statistics.median(r["zero_one_ms"] for r in zero_rows)
+        heap_zo = statistics.median(r["heap_ms"] for r in zero_rows)
+        zero_note = (
+            f"{len(zero_rows)} graphs with weights in {{0, 1}}. "
+            f"Median 0-1 BFS {zo_med:.3f} ms, median heap Dijkstra {heap_zo:.3f} ms."
+        )
     tree = next(r for r in study["instance_selection"] if r["selector"] == "decision_tree")
     conf = tree.get("confusion") or {}
     conf_lines = ["| True \\ Pred | " + " | ".join(sorted({k for row in conf.values() for k in row})) + " |"]
@@ -585,6 +612,10 @@ Log-log slopes are fit to median runtime against vertex count on Erdős–Rényi
 
 {bfs_note}
 
+### 0-1 BFS check
+
+{zero_note}
+
 ## 2. Prediction accuracy
 
 Instance split: train and test are different graphs from the same non-geometric families and the small size band.
@@ -643,9 +674,9 @@ Gated predict-then-select end-to-end {gated['median_e2e_ms']:.3f} ms versus fixe
 
 **RQ5 / H4.** Familiar-instance regret {learned['median_regret']:.2f} versus geometric-family regret {fam_learned['median_regret']:.2f}. {"Supported: the new family is harder." if h4 else "Not supported on this run: the held-out family was not harder by regret."} The family-holdout table repeats the test for Barabási–Albert, Watts–Strogatz, grid, and geometric graphs.
 
-**RQ6.** Compare end-to-end milliseconds with the fixed selector, which pays no feature cost. This run: cost-aware selection {"beat" if h6 else "did not beat"} fixed heap ({aware['median_e2e_ms']:.3f} ms vs {fixed['median_e2e_ms']:.3f} ms). Batch end-to-end over {QUERY_BATCH} queries: cost-aware {aware['median_e2e_batch_ms']:.3f} ms, fixed {fixed['median_e2e_batch_ms']:.3f} ms. Mean fixed-baseline regret on the instance split is {fixed['mean_regret']:.2f}. The cost-aware selector keeps heap Dijkstra unless a cheap model, trained on `{', '.join(CHEAP)}`, predicts that BFS, Dial, or Bellman–Ford saves more than the measured cheap-feature time.
+**RQ6.** Compare end-to-end milliseconds with the fixed selector, which pays no feature cost. This run: cost-aware selection {"beat" if h6 else "did not beat"} fixed heap ({aware['median_e2e_ms']:.3f} ms vs {fixed['median_e2e_ms']:.3f} ms). Batch end-to-end over {QUERY_BATCH} queries: cost-aware {aware['median_e2e_batch_ms']:.3f} ms, fixed {fixed['median_e2e_batch_ms']:.3f} ms. Mean fixed-baseline regret on the instance split is {fixed['mean_regret']:.2f}. The cost-aware selector keeps heap Dijkstra unless a cheap model, trained on `{', '.join(CHEAP)}`, predicts that BFS, 0-1 BFS, Dial, or Bellman–Ford saves more than the measured cheap-feature time.
 
-The rule is: BFS on unweighted graphs; Dial when the weight bound is at most 2, average degree at most 8, and density under 0.08; otherwise heap Dijkstra. Array Dijkstra stays in the feasible set for learning but is not chosen by the hand rule on this CPython harness. The memory-constrained selector refuses an algorithm whose predicted memory exceeds heap Dijkstra's predicted memory. Full-feature predict-then-select remains the research selector; its end-to-end time still includes clustering and BFS depth.
+The rule is: BFS on unweighted graphs; 0-1 BFS when every weight is 0 or 1; Dial when the weight bound is at most 2, average degree at most 8, and density under 0.08; otherwise heap Dijkstra. Array Dijkstra stays in the feasible set for learning but is not chosen by the hand rule on this CPython harness. The memory-constrained selector refuses an algorithm whose predicted memory exceeds heap Dijkstra's predicted memory. Full-feature predict-then-select remains the research selector; its end-to-end time still includes clustering and BFS depth.
 
 ## 4. Ablation
 
@@ -663,6 +694,7 @@ The rule is: BFS on unweighted graphs; Dial when the weight bound is at most 2, 
 - Held-out edge lists in `data/raw/` include provenance in `PROVENANCE.md`. Network Repository and DIMACS archives are not bundled.
 - Negative undirected weights are omitted: an undirected negative edge is a negative cycle of length 2.
 - BFS is a different problem (hop count). It enters the feasible set only for unit weights, where hop count and weighted distance coincide.
+- 0-1 BFS enters the feasible set only when every weight is 0 or 1.
 - Full feature extraction uses one BFS for depth and a sampled clustering pass. The cheap gate skips those passes. Neither path computes all-pairs weighted distances.
 - No second machine was available.
 
@@ -706,6 +738,7 @@ def execute(out_dir: Path, seed: int = 1, repeats: int = REPEATS, timeout_ms: fl
         "importance": permutation_importance(train, instance_test),
         "family_errors": family_errors(train, instance_test),
         "bfs_unweighted": bfs_unweighted_table(cases),
+        "zero_one": zero_one_table(cases),
         "environment": environment_record(),
         "repeats": repeats,
     }
