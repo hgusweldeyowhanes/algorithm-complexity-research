@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import heapq
+from collections import deque
 from math import inf
 
 
@@ -141,4 +142,27 @@ def dial(adj: list[list[tuple[int, int]]], source: int, max_weight: int) -> list
     return distances
 
 
-ALGORITHMS = ("bfs", "dijkstra_heap", "dijkstra_array", "bellman_ford", "dial")
+def zero_one_bfs(adj: list[list[tuple[int, int]]], source: int) -> list[float]:
+    """0-1 BFS. Edge weights must be 0 or 1. O(V+E)."""
+    n = len(adj)
+    if not 0 <= source < n:
+        raise ValueError("Invalid source node")
+    distances = [inf] * n
+    distances[source] = 0
+    queue: deque[int] = deque([source])
+    while queue:
+        u = queue.popleft()
+        for v, weight in adj[u]:
+            if weight not in (0, 1):
+                raise ValueError("0-1 BFS requires weights in {0, 1}")
+            new_distance = distances[u] + weight
+            if new_distance < distances[v]:
+                distances[v] = new_distance
+                if weight == 0:
+                    queue.appendleft(v)
+                else:
+                    queue.append(v)
+    return distances
+
+
+ALGORITHMS = ("bfs", "zero_one_bfs", "dijkstra_heap", "dijkstra_array", "bellman_ford", "dial")
