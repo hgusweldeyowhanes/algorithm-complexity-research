@@ -10,7 +10,14 @@ import tracemalloc
 from dataclasses import dataclass
 from math import inf, isclose
 
-from algoselect.algorithms import bellman_ford, bfs_shortest_paths, dial, dijkstra_array, dijkstra_heap
+from algoselect.algorithms import (
+    bellman_ford,
+    bfs_shortest_paths,
+    dial,
+    dijkstra_array,
+    dijkstra_heap,
+    zero_one_bfs,
+)
 from algoselect.graphs import GraphInstance
 
 # Soft cap: a finished run slower than this is marked timeout and left out of selection.
@@ -128,6 +135,8 @@ def feasible(graph: GraphInstance) -> list[str]:
     names: list[str] = []
     if graph.unweighted and all(w == 1 for w in weights):
         names.append("bfs")
+    if nonnegative and integer and max(weights) <= 1:
+        names.append("zero_one_bfs")
     if nonnegative:
         names.append("dijkstra_heap")
         names.append("dijkstra_array")
@@ -140,6 +149,8 @@ def feasible(graph: GraphInstance) -> list[str]:
 def run_algorithm(name: str, graph: GraphInstance, source: int = 0) -> list[float]:
     if name == "bfs":
         return bfs_shortest_paths(graph.adj, source)
+    if name == "zero_one_bfs":
+        return zero_one_bfs(graph.adj, source)
     if name == "dijkstra_heap":
         return dijkstra_heap(graph.adj, source)
     if name == "dijkstra_array":
