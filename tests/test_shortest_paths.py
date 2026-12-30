@@ -9,10 +9,11 @@ from algoselect.algorithms import (
     dial,
     dijkstra_array,
     dijkstra_heap,
+    zero_one_bfs,
 )
 from algoselect.benchmark import benchmark_graph, feasible, results_match, rss_kb, run_algorithm
 from algoselect.features import CHEAP, FULL, extract, extract_cheap, vector
-from algoselect.graphs import GraphInstance, erdos_renyi, grid_graph, portfolio, query_source
+from algoselect.graphs import GraphInstance, erdos_renyi, grid_graph, portfolio, query_source, with_zero_one_weights
 from algoselect.learn import classification_report, sign_test
 from algoselect.selection import cheap_gated_select, cost_aware_select, design_row, rule_based
 from algoselect.study import SIZE_SPLIT
@@ -40,6 +41,16 @@ def test_weighted_algorithms_agree_on_a_path():
 def test_bfs_counts_hops_not_weights():
     adj, _edges = _path_graph()
     assert bfs_shortest_paths(adj, 0) == [0, 1, 2]
+
+
+def test_zero_one_bfs_matches_heap_on_zero_edges():
+    # 0 --0-- 1 --1-- 2, plus a longer unit path 0 --1-- 2.
+    adj = [[(1, 0), (2, 1)], [(0, 0), (2, 1)], [(0, 1), (1, 1)]]
+    heap = dijkstra_heap(adj, 0)
+    assert zero_one_bfs(adj, 0) == heap
+    assert heap == [0, 0, 1]
+    with pytest.raises(ValueError):
+        zero_one_bfs([[(1, 2)], [(0, 2)]], 0)
 
 
 def test_negative_cycle_and_dijkstra_guard():
@@ -87,8 +98,18 @@ def test_portfolio_covers_selection_regimes():
     assert max(g.n for g in graphs) >= 400
     dense = [g for g in graphs if extract(g)["density"] >= 0.12]
     unweighted = [g for g in graphs if g.unweighted]
-    low_c = [g for g in graphs if not g.unweighted and extract(g)["weight_bound"] <= 2]
-    assert dense and unweighted and low_c
+    low_c = [
+        g for g in graphs
+        if not g.unweighted and 1 < extract(g)["weight_bound"] <= 2
+    ]
+    zero_one = [g for g in graphs if g.graph_id.endswith("-01")]
+    assert dense and unweighted and low_c and zero_one
+    assert "zero_one_bfs" in feasible(zero_one[0])
+    assert "bfs" not in feasible(zero_one[0])
+    assert results_match(run_algorithm("zero_one_bfs", zero_one[0]), run_algorithm("dijkstra_heap", zero_one[0]))
+    assert rule_based(zero_one[0], extract(zero_one[0])) == "zero_one_bfs"
+    chosen_zo, _feats, _ms = cheap_gated_select(zero_one[0])
+    assert chosen_zo == "zero_one_bfs"
     assert rule_based(unweighted[0], extract(unweighted[0])) == "bfs"
     assert rule_based(low_c[0], extract(low_c[0])) == "dial"
     chosen, _feats, cheap_ms = cheap_gated_select(unweighted[0])
