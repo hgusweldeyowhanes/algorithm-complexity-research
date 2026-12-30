@@ -21,6 +21,13 @@ def rule_based(graph: GraphInstance, feats: dict[str, float]) -> str:
         return "bfs"
     if feats["weight_min"] < 0:
         return "bellman_ford"
+    if (
+        "zero_one_bfs" in names
+        and feats["weight_integer"]
+        and feats["weight_max"] <= 1
+        and feats["weight_min"] >= 0
+    ):
+        return "zero_one_bfs"
     # Dial with circular buckets wins when C is tiny and the graph is sparse.
     if (
         feats["weight_bound"] <= 2
@@ -82,6 +89,8 @@ def cheap_gated_select(graph: GraphInstance) -> tuple[str, dict[str, float], flo
         feats = extract_cheap(graph)
         if feats["weight_min"] < 0:
             chosen = "bellman_ford"
+        elif feats["weight_integer"] and feats["weight_max"] <= 1 and feats["weight_min"] >= 0:
+            chosen = "zero_one_bfs"
         elif (
             feats["weight_integer"]
             and feats["weight_bound"] <= 2
