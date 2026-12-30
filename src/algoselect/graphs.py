@@ -208,6 +208,25 @@ def with_isolates(graph: GraphInstance, extra: int = 6) -> GraphInstance:
     )
 
 
+def with_zero_one_weights(graph: GraphInstance, *, seed: int, zero_prob: float = 0.35) -> GraphInstance:
+    """Rewrite undirected weights to {0, 1} so 0-1 BFS is feasible."""
+    rng = random.Random(seed)
+    undirected: dict[tuple[int, int], int] = {}
+    for u, v, _weight in graph.edges[::2]:
+        key = (u, v) if u < v else (v, u)
+        undirected[key] = 0 if rng.random() < zero_prob else 1
+    rewritten = _finalize(
+        graph.n,
+        undirected,
+        graph_id=f"{graph.graph_id}-01",
+        family=graph.family,
+        seed=seed,
+        unweighted=False,
+    )
+    rewritten.notes = "weights rewritten to {0, 1}"
+    return rewritten
+
+
 def portfolio(*, seed: int = 1) -> list[GraphInstance]:
     """Local-PC portfolio sized so algorithms diverge: sparse, dense, low-C, unweighted."""
     graphs: list[GraphInstance] = []
@@ -230,6 +249,11 @@ def portfolio(*, seed: int = 1) -> list[GraphInstance]:
         graphs.append(erdos_renyi(n, 4, seed=seed + 8, weight_hi=2))
         graphs.append(barabasi_albert(n, 3, seed=seed + 7, weight_hi=1))
         graphs.append(grid_graph(n, seed=seed + 7, weight_hi=1))
+    # 0-1 weights — deque BFS should beat heap Dijkstra.
+    for n in (80, 200, 400):
+        graphs.append(with_zero_one_weights(erdos_renyi(n, 4, seed=seed + 31, weight_hi=1), seed=seed + 31))
+        graphs.append(with_zero_one_weights(barabasi_albert(n, 4, seed=seed + 32, weight_hi=1), seed=seed + 32))
+        graphs.append(with_zero_one_weights(grid_graph(n if n != 80 else 81, seed=seed + 33, weight_hi=1), seed=seed + 33))
     # Unweighted — BFS should beat heap Dijkstra.
     for n in (80, 160, 320, 480):
         graphs.append(erdos_renyi(n, 4, seed=seed + 3, unweighted=True))
