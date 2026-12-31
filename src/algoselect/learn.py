@@ -1,10 +1,12 @@
-"""Log-runtime and log-memory regressors, plus a depth-limited selector tree."""
+"""Log-runtime and log-memory regressors, GBRT, regret-weighted classifier, and model I/O."""
 from __future__ import annotations
 
 import math
+import pickle
 import random
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 
 
 def _mae(y, pred) -> float:
@@ -141,9 +143,9 @@ def _reg_tree(X, y, depth, max_depth, rng, min_leaf=4):
             mids = mids[:: max(1, len(mids) // 6)]
         for t in mids:
             left = [i for i, row in enumerate(X) if row[j] <= t]
-            right = [i for i in range(len(X)) if i not in set(left)]
-            if len(left) < min_leaf or len(right) < min_leaf:
+            if len(left) < min_leaf or len(X) - len(left) < min_leaf:
                 continue
+            right = [i for i, row in enumerate(X) if row[j] > t]
             var = (len(left) * _variance([y[i] for i in left]) + len(right) * _variance([y[i] for i in right])) / len(y)
             gain = parent - var
             if best is None or gain > best[0]:
@@ -222,9 +224,9 @@ def _cls_tree(X, y, depth, max_depth, rng):
         mids = [(vals[i] + vals[i + 1]) / 2 for i in range(0, len(vals) - 1, max(1, len(vals) // 5))]
         for t in mids:
             left = [i for i, row in enumerate(X) if row[j] <= t]
-            right = [i for i in range(len(X)) if i not in set(left)]
-            if len(left) < 2 or len(right) < 2:
+            if len(left) < 2 or len(X) - len(left) < 2:
                 continue
+            right = [i for i, row in enumerate(X) if row[j] > t]
             g = (len(left) * _gini([y[i] for i in left]) + len(right) * _gini([y[i] for i in right])) / len(y)
             gain = parent - g
             if best is None or gain > best[0]:
@@ -262,6 +264,157 @@ class TreeClassifier:
 
     def predict(self, X) -> list[str]:
         return [_pred_cls(self.node, row) for row in X]
+
+
+class GradientBoostedLog:
+    """Stagewise gradient-boosted regression trees in log10(y + eps) space."""
+
+    name = "gbrt"
+
+    def __init__(self, n_trees: int = 16, depth: int = 3, lr: float = 0.15, seed: int = 0, eps: float = 1e-3) -> None:
+        self.n_trees = n_trees
+        self.depth = depth
+        self.lr = lr
+        self.seed = seed
+        self.eps = eps
+        self.base = 0.0
+        self.trees: list = []
+
+    def fit(self, X, y):
+        rng = random.Random(self.seed)
+        target = [math.log10(max(0.0, v) + self.eps) for v in y]
+        self.base = sum(target) / max(1, len(target))
+        preds = [self.base] * len(target)
+        self.trees = []
+        for _ in range(self.n_trees):
+            residuals = [t - p for t, p in zip(target, preds)]
+            tree = _reg_tree(X, residuals, 0, self.depth, rng, min_leaf=3)
+            self.trees.append(tree)
+            for i, row in enumerate(X):
+                preds[i] += self.lr * _pred_reg(tree, row)
+        return self
+
+    def predict(self, X) -> list[float]:
+        out: list[float] = []
+        for row in X:
+            z = self.base + sum(self.lr * _pred_reg(tree, row) for tree in self.trees)
+            z = min(6.0, max(-6.0, z))
+            out.append(max(0.0, 10 ** z - self.eps))
+        return out
+
+
+def _weighted_gini(labels: list[str], weights: list[float]) -> float:
+    totals: dict[str, float] = {}
+    w_sum = 0.0
+    for lbl, w in zip(labels, weights):
+        totals[lbl] = totals.get(lbl, 0.0) + w
+        w_sum += w
+    if w_sum <= 0:
+        return 0.0
+    return 1.0 - sum((c / w_sum) ** 2 for c in totals.values())
+
+
+def _weighted_majority(labels: list[str], weights: list[float]) -> str:
+    totals: dict[str, float] = {}
+    for lbl, w in zip(labels, weights):
+        totals[lbl] = totals.get(lbl, 0.0) + w
+    return max(totals, key=totals.get)
+
+
+def _regret_cls_tree(X, y, w, depth, max_depth):
+    if depth >= max_depth or len(set(y)) == 1 or len(y) < 6:
+        return ("leaf", _weighted_majority(y, w))
+    parent = _weighted_gini(y, w)
+    d = len(X[0])
+    best = None
+    for j in range(d):
+        vals = sorted({row[j] for row in X})
+        if len(vals) < 2:
+            continue
+        mids = [(vals[i] + vals[i + 1]) / 2 for i in range(0, len(vals) - 1, max(1, len(vals) // 6))]
+        for t in mids:
+            left = [i for i, row in enumerate(X) if row[j] <= t]
+            if len(left) < 2 or len(X) - len(left) < 2:
+                continue
+            right = [i for i, row in enumerate(X) if row[j] > t]
+            wl = sum(w[i] for i in left)
+            wr = sum(w[i] for i in right)
+            wt = wl + wr
+            if wt <= 0:
+                continue
+            g = (wl * _weighted_gini([y[i] for i in left], [w[i] for i in left]) + wr * _weighted_gini([y[i] for i in right], [w[i] for i in right])) / wt
+            gain = parent - g
+            if best is None or gain > best[0]:
+                best = (gain, j, t, left, right)
+    if best is None or best[0] <= 1e-8:
+        return ("leaf", _weighted_majority(y, w))
+    _, j, t, left, right = best
+    return (
+        "split",
+        j,
+        t,
+        _regret_cls_tree([X[i] for i in left], [y[i] for i in left], [w[i] for i in left], depth + 1, max_depth),
+        _regret_cls_tree([X[i] for i in right], [y[i] for i in right], [w[i] for i in right], depth + 1, max_depth),
+    )
+
+
+class RegretClassifier:
+    """Cost/regret-weighted decision tree prioritizing high-regret instances."""
+
+    name = "regret_tree"
+
+    def __init__(self, depth: int = 4) -> None:
+        self.depth = depth
+        self.node = ("leaf", "dijkstra_heap")
+
+    def fit(self, X, y, sample_weights: list[float] | None = None):
+        w = sample_weights if sample_weights is not None else [1.0] * len(y)
+        self.node = _regret_cls_tree(X, y, w, 0, self.depth)
+        return self
+
+    def predict(self, X) -> list[str]:
+        return [_pred_cls(self.node, row) for row in X]
+
+
+def _ranks(values: list[float]) -> list[float]:
+    indexed = sorted(enumerate(values), key=lambda x: x[1])
+    out = [0.0] * len(values)
+    i = 0
+    while i < len(indexed):
+        j = i
+        while j + 1 < len(indexed) and indexed[j + 1][1] == indexed[i][1]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            out[indexed[k][0]] = avg_rank
+        i = j + 1
+    return out
+
+
+def spearman_corr(y_true: list[float], y_pred: list[float]) -> float:
+    """Spearman rank correlation between actual and predicted values."""
+    if len(y_true) < 2:
+        return 0.0
+    rx = _ranks(y_true)
+    ry = _ranks(y_pred)
+    mx = sum(rx) / len(rx)
+    my = sum(ry) / len(ry)
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    den = math.sqrt(sum((a - mx) ** 2 for a in rx) * sum((b - my) ** 2 for b in ry))
+    return num / den if den > 1e-12 else 0.0
+
+
+def save_bundle(bundle: dict, path: str | Path) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("wb") as fh:
+        pickle.dump(bundle, fh)
+    return target
+
+
+def load_bundle(path: str | Path) -> dict:
+    with Path(path).open("rb") as fh:
+        return pickle.load(fh)
 
 
 def classification_report(y_true: list[str], y_pred: list[str]) -> dict[str, float]:
