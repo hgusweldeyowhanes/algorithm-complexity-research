@@ -132,12 +132,13 @@ def _bfs_depth(adj: list[list[tuple[int, int]]]) -> float:
 
 def extract(graph: GraphInstance) -> dict[str, float]:
     n = graph.n
-    undirected = graph.m_undirected
+    edge_count = graph.edge_count
     degrees = [len(nbrs) for nbrs in graph.adj]
     components, largest, isolated = _components(graph.adj)
-    weights = [w for _u, _v, w in graph.edges[::2]] or [0]
-    max_possible = n * (n - 1) / 2
-    density = undirected / max_possible if max_possible else 0.0
+    edge_sample = graph.edges if graph.directed else graph.edges[::2]
+    weights = [w for _u, _v, w in edge_sample] or [0]
+    max_possible = n * (n - 1) if graph.directed else n * (n - 1) / 2
+    density = edge_count / max_possible if max_possible else 0.0
     avg = sum(degrees) / n if n else 0.0
     var = sum((d - avg) ** 2 for d in degrees) / n if n else 0.0
     ordered = sorted(degrees)
@@ -154,10 +155,10 @@ def extract(graph: GraphInstance) -> dict[str, float]:
         return float(ordered_w[idx])
     unique_w = len(set(weights))
     repeated = 1.0 - (unique_w / len(weights))
-    grid_score = 1.0 if max(degrees or [0]) <= 4 and math.sqrt(var) < 1.0 else 0.0
+    grid_score = 1.0 if (not graph.directed and max(degrees or [0]) <= 4 and math.sqrt(var) < 1.0) else 0.0
     return {
         "vertices": float(n),
-        "edges": float(undirected),
+        "edges": float(edge_count),
         "density": density,
         "average_degree": avg,
         "min_degree": float(min(degrees) if degrees else 0),
@@ -191,16 +192,17 @@ def extract(graph: GraphInstance) -> dict[str, float]:
 def extract_cheap(graph: GraphInstance) -> dict[str, float]:
     """Degree and weight stats for algorithm selection. No clustering or BFS."""
     n = graph.n
-    undirected = graph.m_undirected
+    edge_count = graph.edge_count
     degrees = [len(nbrs) for nbrs in graph.adj]
-    weights = [w for _u, _v, w in graph.edges[::2]] or [0]
-    max_possible = n * (n - 1) / 2
-    density = undirected / max_possible if max_possible else 0.0
+    edge_sample = graph.edges if graph.directed else graph.edges[::2]
+    weights = [w for _u, _v, w in edge_sample] or [0]
+    max_possible = n * (n - 1) if graph.directed else n * (n - 1) / 2
+    density = edge_count / max_possible if max_possible else 0.0
     avg = sum(degrees) / n if n else 0.0
     unique_w = len(set(weights))
     return {
         "vertices": float(n),
-        "edges": float(undirected),
+        "edges": float(edge_count),
         "density": density,
         "average_degree": avg,
         "weight_min": float(min(weights)),
