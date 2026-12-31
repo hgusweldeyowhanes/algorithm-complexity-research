@@ -10,16 +10,18 @@ The system generates graphs, keeps only algorithms that are valid for that graph
 | 0-1 BFS | Every weight is 0 or 1 | O(V+E) |
 | Dijkstra, binary heap | Nonnegative weights | O((V+E) log V) |
 | Dijkstra, array scan | Nonnegative weights | O(V²+E) |
-| Dial | Nonnegative integer weights | O(E+VC) |
+| Dial | Nonnegative integer weights (`C <= 50,000`) | O(E+VC) |
 | Bellman–Ford | Any weights; rejects a reachable negative cycle | O(VE) |
+| SPFA | Any weights; queue-based Bellman–Ford | O(E)–O(VE) |
 
 ## Run
 
 ```bash
 cd algorithm-complexity-research
-PYTHONPATH=src python -m algoselect --seed 1
-PYTHONPATH=src python -m algoselect --inspect data/raw/heldout_road.txt
+PYTHONPATH=src python -m algoselect --seed 1 --save-model results/selector.pkl
+PYTHONPATH=src python -m algoselect --inspect data/raw/heldout_road.txt --load-model results/selector.pkl
 PYTHONPATH=src python -m algoselect --inspect-er 40
+PYTHONPATH=src python -m algoselect --scale large --repeats 5
 python -m pytest -q
 ```
 
