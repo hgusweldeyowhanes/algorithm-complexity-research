@@ -165,4 +165,44 @@ def zero_one_bfs(adj: list[list[tuple[int, int]]], source: int) -> list[float]:
     return distances
 
 
-ALGORITHMS = ("bfs", "zero_one_bfs", "dijkstra_heap", "dijkstra_array", "bellman_ford", "dial")
+def spfa(adj: list[list[tuple[int, float]]], source: int) -> list[float]:
+    """Shortest Path Faster Algorithm (queue-based Bellman-Ford). Handles negative weights."""
+    n = len(adj)
+    if not 0 <= source < n:
+        raise ValueError("Invalid source node")
+    distances = [inf] * n
+    in_queue = [False] * n
+    relax_count = [0] * n
+    distances[source] = 0
+    queue: deque[int] = deque([source])
+    in_queue[source] = True
+    while queue:
+        u = queue.popleft()
+        in_queue[u] = False
+        du = distances[u]
+        for v, weight in adj[u]:
+            cand = du + weight
+            if cand < distances[v]:
+                distances[v] = cand
+                if not in_queue[v]:
+                    relax_count[v] += 1
+                    if relax_count[v] > n:
+                        raise ValueError("Graph contains a reachable negative cycle")
+                    # Small-label-first (SLF) heuristic improves practical speed.
+                    if queue and cand < distances[queue[0]]:
+                        queue.appendleft(v)
+                    else:
+                        queue.append(v)
+                    in_queue[v] = True
+    return distances
+
+
+ALGORITHMS = (
+    "bfs",
+    "zero_one_bfs",
+    "dijkstra_heap",
+    "dijkstra_array",
+    "bellman_ford",
+    "spfa",
+    "dial",
+)
