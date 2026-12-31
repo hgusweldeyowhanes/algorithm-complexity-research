@@ -9,12 +9,33 @@ from algoselect.algorithms import (
     dial,
     dijkstra_array,
     dijkstra_heap,
+    spfa,
     zero_one_bfs,
 )
-from algoselect.benchmark import benchmark_graph, feasible, results_match, rss_kb, run_algorithm
+from algoselect.benchmark import DIAL_MAX_WEIGHT, benchmark_graph, feasible, results_match, rss_kb, run_algorithm
 from algoselect.features import CHEAP, FULL, extract, extract_cheap, vector
-from algoselect.graphs import GraphInstance, erdos_renyi, grid_graph, portfolio, query_source, with_zero_one_weights
-from algoselect.learn import classification_report, sign_test
+from algoselect.graphs import (
+    GraphInstance,
+    directed_dag,
+    directed_potential,
+    erdos_renyi,
+    grid_graph,
+    load_edge_list,
+    portfolio,
+    query_source,
+    with_zero_one_weights,
+)
+from algoselect.learn import (
+    GradientBoostedLog,
+    LinearLog,
+    RegretClassifier,
+    classification_report,
+    load_bundle,
+    save_bundle,
+    sign_test,
+    spearman_corr,
+)
+from algoselect.plots import write_regret_svg, write_scaling_svg
 from algoselect.selection import cheap_gated_select, cost_aware_select, design_row, rule_based
 from algoselect.study import SIZE_SPLIT
 
@@ -214,3 +235,79 @@ def test_timeout_marks_slow_runs_and_sign_test_is_symmetric():
     assert all(row.status == "timeout" for row in rows)
     assert sign_test(8, 1) == sign_test(1, 8)
     assert sign_test(0, 0) == 1.0
+
+
+def test_directed_negative_weights_and_spfa_match_bellman_ford():
+    for g in (directed_dag(30, 4, seed=3, weight_lo=-6, weight_hi=12), directed_potential(30, 4, seed=4)):
+        assert g.directed is True
+        names = feasible(g)
+        assert "dijkstra_heap" not in names or min(w for _, _, w in g.edges) >= 0
+        assert "bellman_ford" in names and "spfa" in names
+        bf = run_algorithm("bellman_ford", g, 0)
+        sp = run_algorithm("spfa", g, 0)
+        assert results_match(sp, bf)
+
+    # Negative cycle detection in SPFA
+    neg_cycle = [[(1, 1)], [(2, -2)], [(0, -2)]]
+    with pytest.raises(ValueError):
+        spfa(neg_cycle, 0)
+
+
+def test_dial_guard_and_load_edge_list_directed_and_float(tmp_path):
+    huge = GraphInstance(
+        "huge", "edge_list", 0, 2,
+        [[(1, DIAL_MAX_WEIGHT + 1)], [(0, DIAL_MAX_WEIGHT + 1)]],
+        [(0, 1, DIAL_MAX_WEIGHT + 1), (1, 0, DIAL_MAX_WEIGHT + 1)],
+        weight_bound=DIAL_MAX_WEIGHT + 1,
+    )
+    assert "dial" not in feasible(huge)
+
+    el = tmp_path / "dir_float.txt"
+    el.write_text("10 20 1.5\n20 30 -0.5\n", encoding="utf-8")
+    g = load_edge_list(str(el), directed=True)
+    assert g.directed is True
+    assert g.n == 3
+    assert g.edge_count == 2
+    assert results_match(run_algorithm("spfa", g, 0), [0.0, 1.5, 1.0])
+
+    empty = tmp_path / "empty.txt"
+    empty.write_text("# comment only\n", encoding="utf-8")
+    eg = load_edge_list(str(empty))
+    assert eg.n == 0
+
+
+def test_size_shift_linear_log_no_exponential_blowup():
+    train_graphs = [erdos_renyi(n, 4, seed=1, weight_hi=20) for n in (60, 100, 150, 200)]
+    X, y = [], []
+    for g in train_graphs:
+        feats = extract_cheap(g)
+        for algo in ("dijkstra_heap", "dijkstra_array"):
+            X.append(design_row(feats, CHEAP, algo))
+            y.append(0.002 * g.n if algo == "dijkstra_heap" else 0.0001 * g.n * g.n)
+    model = LinearLog().fit(X, y)
+    big = extract_cheap(erdos_renyi(800, 4, seed=2, weight_hi=20))
+    preds = model.predict([design_row(big, CHEAP, "dijkstra_heap"), design_row(big, CHEAP, "dijkstra_array")])
+    assert 0.1 < preds[0] < 50.0
+    assert preds[1] > preds[0]
+
+
+def test_gbrt_regret_classifier_spearman_bundle_and_svgs(tmp_path):
+    X = [[float(i), float(i * 2)] for i in range(1, 30)]
+    y = [0.05 * i for i in range(1, 30)]
+    gbrt = GradientBoostedLog(n_trees=10, depth=3, seed=1).fit(X, y)
+    preds = gbrt.predict(X)
+    assert spearman_corr(y, preds) > 0.9
+
+    labels = ["bfs" if i < 15 else "dijkstra_heap" for i in range(1, 30)]
+    weights = [10.0 if i >= 15 else 1.0 for i in range(1, 30)]
+    rclf = RegretClassifier(depth=3).fit(X, labels, sample_weights=weights)
+    assert rclf.predict([[25.0, 50.0]])[0] == "dijkstra_heap"
+
+    pkl = save_bundle({"model": gbrt}, tmp_path / "m.pkl")
+    loaded = load_bundle(pkl)
+    assert loaded["model"].predict([[10.0, 20.0]])[0] > 0
+
+    s_svg = write_scaling_svg([{"algorithm": "dijkstra_heap", "sizes": [80, 160], "times": [0.1, 0.2], "loglog_slope": 1.0}], tmp_path / "scaling.svg")
+    r_svg = write_regret_svg([{"selector": "oracle", "median_e2e_ms": 0.1, "mean_regret": 1.0}], tmp_path / "regret.svg")
+    assert "<svg" in s_svg.read_text(encoding="utf-8")
+    assert "<svg" in r_svg.read_text(encoding="utf-8")
