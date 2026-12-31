@@ -1,26 +1,24 @@
-"""Feasible-set selectors: fixed, rule, predict-then-select, classifier, oracle."""
+"""Feasible-set selectors: fixed, rule, predict-then-select, gated, cost-aware, memory-capped, oracle."""
 from __future__ import annotations
 
 import math
 import time
 
 from algoselect.algorithms import ALGORITHMS
-from algoselect.benchmark import feasible
+from algoselect.benchmark import DIAL_MAX_WEIGHT, feasible
 from algoselect.features import extract_cheap, vector
 from algoselect.graphs import GraphInstance
 
+_SIZE_LOG_COLS = {"vertices", "edges", "largest_component", "bfs_depth"}
+
 
 def rule_based(graph: GraphInstance, feats: dict[str, float]) -> str:
-    """Hand rule from measured regimes: BFS / low-C Dial / else heap.
-
-    Array Dijkstra is omitted: on this CPython harness it does not beat the
-    binary-heap implementation at the sizes we can finish locally.
-    """
+    """Hand rule from measured regimes: BFS / 0-1 BFS / SPFA (negative) / low-C Dial / else heap."""
     names = feasible(graph)
     if "bfs" in names and graph.unweighted:
         return "bfs"
     if feats["weight_min"] < 0:
-        return "bellman_ford"
+        return "spfa" if "spfa" in names else "bellman_ford"
     if (
         "zero_one_bfs" in names
         and feats["weight_integer"]
@@ -45,6 +43,8 @@ def fixed_baseline(graph: GraphInstance) -> str:
     names = feasible(graph)
     if "dijkstra_heap" in names:
         return "dijkstra_heap"
+    if "spfa" in names:
+        return "spfa"
     return names[0]
 
 
@@ -55,11 +55,14 @@ def oracle(runtime: dict[str, float]) -> str:
 def design_row(feats: dict[str, float], names: tuple[str, ...], algorithm: str) -> list[float]:
     """Graph features, algorithm one-hot, and per-algorithm log-size terms.
 
-    The regressors fit log runtime. Per-algorithm log V and log E terms let each
-    algorithm keep its own growth slope, so heap and array Dijkstra can diverge
-    as graphs get larger.
+    Log-scales size/count columns inside the model design matrix so LinearLog
+    fits power-law runtime growth without exponential blowup on larger graphs.
     """
-    base = vector(feats, names)
+    raw_vec = vector(feats, names)
+    base = [
+        math.log10(max(0.0, val) + 1.0) if name in _SIZE_LOG_COLS else val
+        for name, val in zip(names, raw_vec)
+    ]
     onehot = [1.0 if algorithm == name else 0.0 for name in ALGORITHMS]
     log_v = math.log10(max(feats["vertices"], 1.0))
     log_e = math.log10(max(feats["edges"], 0.0) + 1.0)
@@ -74,13 +77,7 @@ def predict_then_select(model, graph: GraphInstance, feats: dict[str, float], na
 
 
 def cheap_gated_select(graph: GraphInstance) -> tuple[str, dict[str, float], float]:
-    """Cheap pre-check. Heap Dijkstra stays the default unless a cheap regime wins.
-
-    Unweighted graphs take BFS from the graph flag and skip feature extraction.
-    Other graphs use counts and weights only. Clustering and BFS depth stay off
-    this path so selection overhead can stay below the algorithm gap.
-    Feasibility comes from the cheap weight stats, not a second edge scan.
-    """
+    """Cheap pre-check. Heap Dijkstra stays the default unless a cheap regime wins."""
     t0 = time.perf_counter()
     if graph.unweighted:
         chosen = "bfs"
@@ -88,12 +85,13 @@ def cheap_gated_select(graph: GraphInstance) -> tuple[str, dict[str, float], flo
     else:
         feats = extract_cheap(graph)
         if feats["weight_min"] < 0:
-            chosen = "bellman_ford"
+            chosen = "spfa"
         elif feats["weight_integer"] and feats["weight_max"] <= 1 and feats["weight_min"] >= 0:
             chosen = "zero_one_bfs"
         elif (
             feats["weight_integer"]
             and feats["weight_bound"] <= 2
+            and feats["weight_bound"] <= DIAL_MAX_WEIGHT
             and feats["average_degree"] <= 8
             and feats["density"] < 0.08
         ):
@@ -111,15 +109,21 @@ def gated_predict_then_select(
     names: tuple[str, ...],
     feature_ms: float,
 ) -> str:
-    """Cheap pre-check gate. Heap Dijkstra stays the default.
-
-    Full-model arguments stay in the signature for the research callers.
-    The gate itself uses the cheap path so feature cost cannot erase the
-    algorithm gap on small graphs.
-    """
-    del model, feats, names, feature_ms
-    chosen, _cheap_feats, _cheap_ms = cheap_gated_select(graph)
-    return chosen
+    """Cheap gate first; consult the full model only when the gate flags a non-heap regime."""
+    del feature_ms
+    candidate, cheap_feats, _cheap_ms = cheap_gated_select(graph)
+    if graph.unweighted or not cheap_feats:
+        return candidate
+    if candidate == "dijkstra_heap":
+        return "dijkstra_heap"
+    if candidate == "spfa":
+        # Negative weights: choose between spfa and bellman_ford via model.
+        rows = [design_row(feats, names, "bellman_ford"), design_row(feats, names, "spfa")]
+        p_bf, p_spfa = model.predict(rows)
+        return "spfa" if p_spfa <= p_bf else "bellman_ford"
+    rows = [design_row(feats, names, "dijkstra_heap"), design_row(feats, names, candidate)]
+    p_heap, p_cand = model.predict(rows)
+    return candidate if p_cand < p_heap else "dijkstra_heap"
 
 
 def cost_aware_select(
@@ -128,20 +132,20 @@ def cost_aware_select(
     cheap_names: tuple[str, ...],
     overhead_ms: float,
 ) -> str:
-    """Keep heap Dijkstra unless the cheap model predicts a saving above the selection cost.
-
-    Unweighted graphs still take BFS, because that choice uses the graph flag and
-    pays no feature pass. Weighted graphs extract cheap features, ask the model
-    for the fixed baseline and the cheap-gate candidate, and switch only when the
-    predicted saving is larger than `overhead_ms`.
-    """
-    baseline = fixed_baseline(graph)
+    """Keep heap Dijkstra unless the cheap model predicts a saving above the selection cost."""
     candidate, feats, _gate_ms = cheap_gated_select(graph)
-    if candidate == baseline or not feats:
+    if graph.unweighted or not feats:
         return candidate
-    # The cheap gate already paid for features. Ask the model only when the gate
-    # wants to leave the fixed baseline.
-    if baseline not in feasible(graph) or candidate not in feasible(graph):
+    if feats["weight_min"] < 0:
+        baseline = "bellman_ford"
+        if candidate == baseline:
+            return baseline
+        rows = [design_row(feats, cheap_names, baseline), design_row(feats, cheap_names, candidate)]
+        pred_base, pred_cand = model.predict(rows)
+        return candidate if (pred_base - pred_cand > overhead_ms) else baseline
+
+    baseline = "dijkstra_heap"
+    if candidate == baseline:
         return baseline
     rows = [design_row(feats, cheap_names, baseline), design_row(feats, cheap_names, candidate)]
     pred_base, pred_cand = model.predict(rows)
