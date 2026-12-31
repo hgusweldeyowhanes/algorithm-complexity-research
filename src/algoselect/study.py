@@ -27,15 +27,20 @@ from algoselect.features import (
 from algoselect.graphs import GraphInstance, load_edge_list, portfolio, query_source
 from algoselect.learn import (
     ForestLog,
+    GradientBoostedLog,
     LinearLog,
     MedianBaseline,
+    RegretClassifier,
     Score,
     TreeClassifier,
     classification_report,
     loglog_slope,
+    save_bundle,
     score,
     sign_test,
+    spearman_corr,
 )
+from algoselect.plots import write_regret_svg, write_scaling_svg
 from algoselect.selection import (
     cheap_gated_select,
     cost_aware_select,
@@ -129,13 +134,23 @@ def _xy(cases: list[Case], names: tuple[str, ...], target: str):
 
 def _fit_trio(train: list[Case], names: tuple[str, ...], target: str):
     X, y = _xy(train, names, target)
-    models = [MedianBaseline().fit(X, y), LinearLog().fit(X, y), ForestLog(seed=1).fit(X, y)]
+    models = [
+        MedianBaseline().fit(X, y),
+        LinearLog().fit(X, y),
+        ForestLog(seed=1).fit(X, y),
+        GradientBoostedLog(seed=1).fit(X, y),
+    ]
     return models
 
 
 def _eval_models(models, test: list[Case], names, target: str) -> list[Score]:
     X, y = _xy(test, names, target)
-    return [score(m.name, target, y, m.predict(X)) for m in models]
+    out = []
+    for m in models:
+        pred = m.predict(X)
+        sc = score(m.name, target, y, pred)
+        out.append((sc, spearman_corr(y, pred)))
+    return out
 
 
 def _legal_choice(case: Case, algo: str) -> str:
@@ -169,6 +184,9 @@ def _summarize_selector(
         extra = (feature_ms + infer_ms) if include_overhead else 0.0
         e2e.append(extra + got)
         regrets.append(got / best if best > 0 else 1.0)
+    sorted_regrets = sorted(regrets)
+    p95_regret = sorted_regrets[min(len(sorted_regrets) - 1, int(0.95 * (len(sorted_regrets) - 1)))] if sorted_regrets else 0.0
+    oracle_hits = sum(1 for r in regrets if r <= 1.0 + 1e-9)
     return {
         "selector": name,
         "graphs": float(len(pairs)),
@@ -184,6 +202,8 @@ def _summarize_selector(
         "speedup": (statistics.median(base_times) / statistics.median(chosen)) if chosen and statistics.median(chosen) else 0.0,
         "median_regret": statistics.median(regrets) if regrets else 0.0,
         "mean_regret": (sum(regrets) / len(regrets)) if regrets else 0.0,
+        "p95_regret": p95_regret,
+        "oracle_hit_rate": oracle_hits / max(1, len(regrets)),
         "median_e2e_ms": statistics.median(e2e) if e2e else 0.0,
         "median_e2e_batch_ms": statistics.median(
             [(item - got) + QUERY_BATCH * got for item, got in zip(e2e, chosen)]
@@ -212,11 +232,16 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
     linear_mem = mem_models[1]
     cheap_time = LinearLog().fit(*_xy(train, CHEAP, "runtime"))
     train_overhead = statistics.median(c.cheap_feature_ms for c in train) if train else 0.0
-    Xc, yc = [], []
+    Xc, yc, wc = [], [], []
     for case in train:
         Xc.append(vector(case.feats, feature_names))
-        yc.append(oracle(case.runtime))
+        best_algo = oracle(case.runtime)
+        yc.append(best_algo)
+        times_sorted = sorted(case.runtime.values())
+        gap = (times_sorted[1] - times_sorted[0]) if len(times_sorted) >= 2 else 0.01
+        wc.append(max(0.01, gap))
     clf = TreeClassifier(depth=4, seed=2).fit(Xc, yc)
+    regret_clf = RegretClassifier(depth=4).fit(Xc, yc, sample_weights=wc)
 
     buckets = {
         "fixed_dijkstra_heap": [],
@@ -226,6 +251,7 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
         "cheap_gated": [],
         "cost_aware": [],
         "decision_tree": [],
+        "regret_tree": [],
         "memory_constrained": [],
         "oracle": [],
     }
@@ -238,26 +264,32 @@ def evaluate_selectors(train: list[Case], test: list[Case], feature_names: tuple
         chosen = predict_then_select(linear_time, case.graph, case.feats, feature_names)
         infer = (time.perf_counter() - t0) * 1000.0
         buckets["predict_then_select"].append((case, _legal_choice(case, chosen), infer, case.feature_ms))
-        t0 = time.perf_counter()
         cheap_choice, _cheap_feats, cheap_ms = cheap_gated_select(case.graph)
-        infer = (time.perf_counter() - t0) * 1000.0
-        buckets["cheap_gated"].append((case, _legal_choice(case, cheap_choice), 0.0, infer))
+        buckets["cheap_gated"].append((case, _legal_choice(case, cheap_choice), 0.0, cheap_ms))
         t0 = time.perf_counter()
         aware = cost_aware_select(cheap_time, case.graph, CHEAP, train_overhead)
-        infer = (time.perf_counter() - t0) * 1000.0
-        buckets["cost_aware"].append((case, _legal_choice(case, aware), 0.0, infer))
+        total_aware_ms = (time.perf_counter() - t0) * 1000.0
+        aware_infer = max(0.0, total_aware_ms - case.cheap_feature_ms)
+        buckets["cost_aware"].append((case, _legal_choice(case, aware), aware_infer, case.cheap_feature_ms))
         t0 = time.perf_counter()
         gated = gated_predict_then_select(
             linear_time, case.graph, case.feats, feature_names, case.feature_ms
         )
-        infer = (time.perf_counter() - t0) * 1000.0
-        buckets["gated_predict_then_select"].append((case, _legal_choice(case, gated), 0.0, infer))
+        gated_total_ms = (time.perf_counter() - t0) * 1000.0
+        gated_infer = max(0.0, gated_total_ms - case.cheap_feature_ms)
+        buckets["gated_predict_then_select"].append((case, _legal_choice(case, gated), gated_infer, case.cheap_feature_ms))
         t0 = time.perf_counter()
         label = clf.predict([vector(case.feats, feature_names)])[0]
         infer = (time.perf_counter() - t0) * 1000.0
         if label not in feasible(case.graph):
             label = rule_based(case.graph, case.feats)
         buckets["decision_tree"].append((case, _legal_choice(case, label), infer, case.feature_ms))
+        t0 = time.perf_counter()
+        rlabel = regret_clf.predict([vector(case.feats, feature_names)])[0]
+        rinfer = (time.perf_counter() - t0) * 1000.0
+        if rlabel not in feasible(case.graph):
+            rlabel = rule_based(case.graph, case.feats)
+        buckets["regret_tree"].append((case, _legal_choice(case, rlabel), rinfer, case.feature_ms))
         t0 = time.perf_counter()
         constrained = memory_constrained(linear_time, linear_mem, case.graph, case.feats, feature_names)
         infer = (time.perf_counter() - t0) * 1000.0
@@ -330,6 +362,7 @@ def growth_table(cases: list[Case]) -> list[dict]:
         "dijkstra_heap": 1.0,
         "dijkstra_array": 2.0,
         "bellman_ford": 2.0,
+        "spfa": 2.0,
         "dial": 1.0,
         "zero_one_bfs": 1.0,
     }
@@ -479,18 +512,21 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
             for row in case.rows:
                 writer.writerow({k: getattr(row, k) for k in fields})
 
-    def score_table(scores: list[Score]) -> str:
-        lines = ["| Model | Target | MAE | Rel. MAE | RMSE | R² |", "|-------|--------|-----|----------|------|----|"]
-        for s in scores:
+    def score_table(scores: list[tuple[Score, float]]) -> str:
+        lines = [
+            "| Model | Target | MAE | Rel. MAE | RMSE | R² | Spearman |",
+            "|-------|--------|-----|----------|------|----|----------|",
+        ]
+        for s, sp in scores:
             lines.append(
-                f"| {s.name} | {s.target} | {s.mae:.3f} | {s.rel_mae:.3f} | {s.rmse:.3f} | {s.r2:.3f} |"
+                f"| {s.name} | {s.target} | {s.mae:.3f} | {s.rel_mae:.3f} | {s.rmse:.3f} | {s.r2:.3f} | {sp:.3f} |"
             )
         return "\n".join(lines)
 
     def sel_table(rows: list[dict]) -> str:
         lines = [
-            "| Selector | Graphs | Median ms | Mean ms | IQR ms | Wins | Losses | Sign p | Speedup vs heap | Regret vs oracle | End-to-end ms | Batch e2e ms |",
-            "|----------|--------|-----------|---------|--------|------|--------|--------|-----------------|------------------|---------------|--------------|",
+            "| Selector | Graphs | Median ms | Mean ms | IQR ms | Wins | Losses | Sign p | Speedup vs heap | Med. regret | Mean regret | p95 regret | Oracle hit | End-to-end ms | Batch e2e ms |",
+            "|----------|--------|-----------|---------|--------|------|--------|--------|-----------------|-------------|-------------|------------|------------|---------------|--------------|",
         ]
         for row in rows:
             lines.append(
@@ -498,6 +534,8 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
                 f"{row.get('mean_runtime_ms', 0.0):.3f} | {row['runtime_iqr_ms']:.3f} | "
                 f"{int(row.get('paired_wins', 0))} | {int(row.get('paired_losses', 0))} | "
                 f"{row.get('sign_p', 1.0):.3f} | {row['speedup']:.2f} | {row['median_regret']:.2f} | "
+                f"{row.get('mean_regret', 0.0):.2f} | {row.get('p95_regret', 0.0):.2f} | "
+                f"{row.get('oracle_hit_rate', 0.0):.2f} | "
                 f"{row['median_e2e_ms']:.3f} | {row['median_e2e_batch_ms']:.3f} |"
             )
         return "\n".join(lines)
@@ -554,8 +592,8 @@ def write_outputs(study: dict, out_dir: Path) -> Path:
     env = study.get("environment", {})
 
     inst = study["instance_scores"]
-    best_runtime = min((s for s in inst if s.target == "runtime"), key=lambda s: s.mae)
-    mean_runtime = next(s for s in inst if s.name == "median_baseline" and s.target == "runtime")
+    best_runtime, _best_sp = min(((s, sp) for s, sp in inst if s.target == "runtime"), key=lambda item: item[0].mae)
+    mean_runtime = next(s for s, _sp in inst if s.name == "median_baseline" and s.target == "runtime")
     h1 = best_runtime.r2 > 0.3 and best_runtime.mae < mean_runtime.mae
     counts = next(r for r in study["ablation"] if r["features"] == "counts_only")
     full = next(r for r in study["ablation"] if r["features"] == "structural_and_weights")
@@ -592,9 +630,9 @@ Measured study for the handbook *Machine Learning-Based Algorithmic Complexity P
 - CPU: {env.get('cpu', 'unknown')} ({env.get('cpu_count', os.cpu_count())} logical)
 - RAM: {env.get('ram_gb', 'unknown')} GB
 - NumPy: {env.get('numpy', 'unknown')}
-- Timeout: {TIMEOUT_MS:.0f} ms per algorithm run
-- Graphs: Erdős–Rényi, Barabási–Albert, Watts–Strogatz, random geometric, grid, dense ER, low and high weight-bound sparse graphs, disconnected graphs, unweighted ER, and held-out edge lists in `data/raw/`
-- Feasible set: BFS only when every weight is 1; heap Dijkstra, array Dijkstra, and Dial on nonnegative integer weights; Bellman–Ford on every graph in this set
+- Timeout: {study.get('timeout_ms', TIMEOUT_MS):.0f} ms per algorithm run
+- Graphs: Erdős–Rényi, Barabási–Albert, Watts–Strogatz, random geometric, grid, dense ER, low and high weight-bound sparse graphs, disconnected graphs, unweighted ER, directed negative-weight DAGs/potential graphs, and held-out edge lists in `data/raw/`
+- Feasible set: BFS only when every weight is 1; 0-1 BFS on `{0, 1}` weights; heap Dijkstra, array Dijkstra, and Dial (when `C <= 50,000`) on nonnegative integer weights; Bellman–Ford and SPFA on every graph (including negative weights)
 - Splits are by graph instance. Train/test under {SIZE_SPLIT} vertices; size shift uses graphs with at least {SIZE_SPLIT} vertices. Each graph is queried from a seed-derived source, not always vertex 0. Algorithm order is shuffled. Repeated timings of the same graph stay together.
 - Timing uses {study.get('repeats', REPEATS)} repetitions. Batch end-to-end time charges feature extraction once and then solves {QUERY_BATCH} queries.
 
@@ -689,7 +727,7 @@ The rule is: BFS on unweighted graphs; 0-1 BFS when every weight is 0 or 1; Dial
 - Graph sizes stay local-PC scale, including a sparse 800-vertex band. Slopes can change at DIMACS scale.
 - Linear size-shift error can grow on that larger band. Read the size-shift table beside the instance-split scores.
 - {study.get('repeats', REPEATS)} repetitions in this run. Pass `--repeats 20` for the handbook range. The IQR column shows timing noise.
-- A run slower than {TIMEOUT_MS:.0f} ms is marked timeout and left out of selection.
+- A run slower than {study.get('timeout_ms', TIMEOUT_MS):.0f} ms is marked timeout and left out of selection.
 - Memory is reported as tracemalloc peak and process RSS.
 - Held-out edge lists in `data/raw/` include provenance in `PROVENANCE.md`. Network Repository and DIMACS archives are not bundled.
 - Negative undirected weights are omitted: an undirected negative edge is a negative cycle of length 2.
@@ -702,13 +740,23 @@ The rule is: BFS on unweighted graphs; 0-1 BFS when every weight is 0 or 1; Dial
 
 The portfolio mixes sparse, dense, low and high weight-bound, disconnected, and unweighted graphs so the oracle can beat fixed heap Dijkstra. Full-feature selection can win on algorithm time and still lose after clustering and BFS depth. The cost-aware selector keeps heap Dijkstra unless the predicted saving is larger than the cheap-feature cost. Batch queries charge that feature cost once. The same pipeline is the one to rerun when a sampled real network is dropped in as an edge list.
 """
+    write_scaling_svg(study["growth"], out_dir / "scaling.svg")
+    write_regret_svg(study["instance_selection"], out_dir / "regret.svg")
+    text += "\n## Visuals\n\n- `results/scaling.svg` — log-log runtime scaling curves\n- `results/regret.svg` — end-to-end runtime and regret comparison across selectors\n"
     path = out_dir / "PAPER.md"
     path.write_text(text, encoding="utf-8")
     return path
 
 
-def execute(out_dir: Path, seed: int = 1, repeats: int = REPEATS, timeout_ms: float = TIMEOUT_MS) -> Path:
-    graphs = portfolio(seed=seed) + portfolio(seed=seed + 1)
+def execute(
+    out_dir: Path,
+    seed: int = 1,
+    repeats: int = REPEATS,
+    timeout_ms: float = TIMEOUT_MS,
+    scale: str = "standard",
+    save_model: Path | None = None,
+) -> Path:
+    graphs = portfolio(seed=seed, scale=scale) + portfolio(seed=seed + 1, scale=scale)
     raw_dir = Path(__file__).resolve().parents[2] / "data" / "raw"
     if raw_dir.exists():
         for path in sorted(raw_dir.glob("*.txt")):
@@ -722,6 +770,23 @@ def execute(out_dir: Path, seed: int = 1, repeats: int = REPEATS, timeout_ms: fl
     if bad:
         raise RuntimeError(f"correctness failed: {bad}")
     train, instance_test, size_test, family_test, transfer = split_cases(cases, seed=seed)
+
+    if save_model is not None:
+        all_small = train + instance_test
+        cheap_time = LinearLog().fit(*_xy(all_small, CHEAP, "runtime"))
+        full_time = LinearLog().fit(*_xy(all_small, FULL, "runtime"))
+        overhead = statistics.median(c.cheap_feature_ms for c in all_small) if all_small else 0.0
+        save_bundle(
+            {
+                "cheap_time": cheap_time,
+                "full_time": full_time,
+                "cheap_names": CHEAP,
+                "full_names": FULL,
+                "overhead_ms": overhead,
+            },
+            save_model,
+        )
+
     study = {
         "cases": cases,
         "growth": growth_table(cases),
@@ -741,5 +806,7 @@ def execute(out_dir: Path, seed: int = 1, repeats: int = REPEATS, timeout_ms: fl
         "zero_one": zero_one_table(cases),
         "environment": environment_record(),
         "repeats": repeats,
+        "timeout_ms": timeout_ms,
+        "scale": scale,
     }
     return write_outputs(study, out_dir)

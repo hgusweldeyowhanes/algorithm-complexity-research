@@ -16,12 +16,14 @@ from algoselect.algorithms import (
     dial,
     dijkstra_array,
     dijkstra_heap,
+    spfa,
     zero_one_bfs,
 )
 from algoselect.graphs import GraphInstance
 
 # Soft cap: a finished run slower than this is marked timeout and left out of selection.
 DEFAULT_TIMEOUT_MS = 750.0
+DIAL_MAX_WEIGHT = 50_000
 
 
 def environment_record() -> dict[str, str]:
@@ -131,22 +133,30 @@ def feasible(graph: GraphInstance) -> list[str]:
     """Algorithms that solve the same task as the graph's weights allow."""
     weights = [w for _u, _v, w in graph.edges] or [1]
     nonnegative = min(weights) >= 0
+    max_w = max(weights)
     integer = all(float(w).is_integer() for w in weights)
     names: list[str] = []
     if graph.unweighted and all(w == 1 for w in weights):
         names.append("bfs")
-    if nonnegative and integer and max(weights) <= 1:
+    if nonnegative and integer and max_w <= 1:
         names.append("zero_one_bfs")
     if nonnegative:
         names.append("dijkstra_heap")
         names.append("dijkstra_array")
-        if integer:
+        if integer and max_w <= DIAL_MAX_WEIGHT:
             names.append("dial")
     names.append("bellman_ford")
+    names.append("spfa")
     return names
 
 
-def run_algorithm(name: str, graph: GraphInstance, source: int = 0) -> list[float]:
+def run_algorithm(
+    name: str,
+    graph: GraphInstance,
+    source: int = 0,
+    *,
+    weight_bound: int | None = None,
+) -> list[float]:
     if name == "bfs":
         return bfs_shortest_paths(graph.adj, source)
     if name == "zero_one_bfs":
@@ -157,8 +167,15 @@ def run_algorithm(name: str, graph: GraphInstance, source: int = 0) -> list[floa
         return dijkstra_array(graph.adj, source)
     if name == "bellman_ford":
         return bellman_ford(graph.n, graph.edges, source)
+    if name == "spfa":
+        return spfa(graph.adj, source)
     if name == "dial":
-        bound = max((w for _u, _v, w in graph.edges), default=0)
+        if weight_bound is not None:
+            bound = weight_bound
+        elif graph.weight_bound is not None:
+            bound = graph.weight_bound
+        else:
+            bound = int(max((w for _u, _v, w in graph.edges), default=0))
         return dial(graph.adj, source, bound)
     raise KeyError(name)
 
@@ -228,13 +245,14 @@ class Observation:
 
 def _graph_stats(graph: GraphInstance) -> tuple[float, float, float, float, float]:
     n = graph.n
-    edges = graph.m_undirected
-    max_possible = n * (n - 1) / 2
+    edges = graph.edge_count
+    max_possible = n * (n - 1) if graph.directed else n * (n - 1) / 2
     density = edges / max_possible if max_possible else 0.0
     degrees = [len(nbrs) for nbrs in graph.adj]
     avg = sum(degrees) / n if n else 0.0
     var = sum((d - avg) ** 2 for d in degrees) / n if n else 0.0
-    weights = [w for _u, _v, w in graph.edges[::2]] or [0]
+    edge_sample = graph.edges if graph.directed else graph.edges[::2]
+    weights = [w for _u, _v, w in edge_sample] or [0]
     mean = sum(weights) / len(weights)
     wvar = sum((w - mean) ** 2 for w in weights) / len(weights)
     return density, avg, var, mean, wvar ** 0.5
@@ -251,16 +269,17 @@ def benchmark_graph(
     env = environment_record()
     env_text = ";".join(f"{k}={v}" for k, v in env.items())
     density, avg, var, wmean, wstd = _graph_stats(graph)
-    reference_name = "dijkstra_heap" if "dijkstra_heap" in names else names[0]
+    bound = graph.weight_bound if graph.weight_bound is not None else int(max((w for _u, _v, w in graph.edges), default=0))
+    reference_name = "dijkstra_heap" if "dijkstra_heap" in names else ("spfa" if "spfa" in names else names[0])
     t0 = time.perf_counter()
-    reference = run_algorithm(reference_name, graph, source)
+    reference = run_algorithm(reference_name, graph, source, weight_bound=bound)
     ref_ms = (time.perf_counter() - t0) * 1000.0
     order = list(names)
     random.Random(graph.seed + source).shuffle(order)
     rows: list[Observation] = []
     for name in order:
         t0 = time.perf_counter()
-        distances = run_algorithm(name, graph, source)
+        distances = run_algorithm(name, graph, source, weight_bound=bound)
         first_ms = (time.perf_counter() - t0) * 1000.0
         timed_out = first_ms > timeout_ms or ref_ms > timeout_ms
         if name == "bfs":
@@ -276,14 +295,14 @@ def benchmark_graph(
             rss = rss_kb()
             status = "timeout"
         else:
-            samples = measure_runtime_ms(lambda n=name: run_algorithm(n, graph, source), repeats=repeats)
+            samples = measure_runtime_ms(lambda n=name: run_algorithm(n, graph, source, weight_bound=bound), repeats=repeats)
             if any(sample > timeout_ms for sample in samples):
                 status = "timeout"
                 correct = False
             else:
                 status = "ok"
-            peak = measure_peak_kb(lambda n=name: run_algorithm(n, graph, source))
-            rss = measure_rss_kb(lambda n=name: run_algorithm(n, graph, source))
+            peak = measure_peak_kb(lambda n=name: run_algorithm(n, graph, source, weight_bound=bound))
+            rss = measure_rss_kb(lambda n=name: run_algorithm(n, graph, source, weight_bound=bound))
         for i, sample in enumerate(samples):
             rows.append(
                 Observation(
@@ -291,7 +310,7 @@ def benchmark_graph(
                     graph_family=graph.family,
                     seed=graph.seed,
                     vertices=graph.n,
-                    edges=graph.m_undirected,
+                    edges=graph.edge_count,
                     density=density,
                     average_degree=avg,
                     degree_variance=var,
